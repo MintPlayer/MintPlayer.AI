@@ -282,6 +282,9 @@ Extended CONNECT, RFC 8441)** so the socket works under HTTP/1.1 and HTTP/2.
   `substeps` is what keeps the two worlds in lockstep. This is why the search config stays at the full
   `depth 3 / topK 5 / topK2 2`: the worker is what makes keeping it affordable. See
   `prd/SUIKA_WATCH_AI_STALL_PRD.md`.
+- **Suika's "Demo" button (M75)** replays a fixed drop list (`suika-demo-plan.ts`) through a normal
+  `SuikaGame`. Changing the physics or fruit radii invalidates it: `suika-demo.spec.ts` fails, and
+  `tools/suika_demo_search.mts` generates a new one.
 - Games that still stream (see the remaining `*Controller`s) follow the pattern below.
 
 ```csharp

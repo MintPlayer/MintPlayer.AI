@@ -3775,3 +3775,11 @@ the first checkpoint after a resume writes a real rung, so a store repairs itsel
 - **Fix:** music is now a C5–C6 pentatonic melody of self-stopping triangle notes on a lookahead scheduler; `MinMusicHz = 500` floor.
 - **Tests:** 3 new cases in `suika-audio.spec.ts` (13/13 green), including the speaker-safe frequency floor.
 - **M71/M72 status:** their changes stay (gesture-gated music, mute covers music, idle suspend), but neither was the cause of this buzz.
+
+## M75 — Suika: "Demo" button — two watermelons can merge  *(2026-12-22; branch `m75-suika-demo`)* ✅
+
+- **Question:** can a player reach the top of the chain, a watermelon pair, before the board overflows? Yes.
+- **How:** `tools/suika_demo_search.mts` beam-searches the real solver (rotation on) for a legal drop list. Only droppable tiers, the normal cooldown and the normal game-over rules; only the fruit order is chosen instead of random. Result: 161 drops (24 grapes, 29 dekopons, 108 persimmons), 2996 points.
+- **Demo:** `SuikaDemo` replays that list step by step. The solver is deterministic at a fixed step, so the replay is exact. Playback runs at 3x until the last four drops. It uses its own `SuikaGame` without `localStorage`, so the player's game and high score are untouched.
+- **Close to the limit:** at one point a fruit rests above the danger line for 1.38 s of the allowed 1.5 s.
+- **Test:** `suika-demo.spec.ts` replays the plan and fails if a physics change breaks it; then regenerate the plan with the tool.

@@ -8,6 +8,7 @@
 <div class="modes">
   <button type="button" [color]="mode() === 'human' ? colors.primary : colors.secondary" (click)="setMode('human')">Play yourself</button>
   <button type="button" [color]="mode() === 'watch' ? colors.primary : colors.secondary" (click)="setMode('watch')">Watch AI</button>
+  <button type="button" [color]="mode() === 'demo' ? colors.primary : colors.secondary" (click)="startDemo()">Demo</button>
   @if (mode() === 'human') {
     <!-- Outside the board (no stray drop-taps land on it) and two-step: the first tap only arms it. -->
     <button
@@ -72,6 +73,8 @@
 
 @if (mode() === 'human') {
   <p class="hint">Aim and tap to drop. Toolbar (top-right of the board): sound · tier labels · theme · music.</p>
+} @else if (mode() === 'demo') {
+  <p class="hint">Yes, two watermelons can merge. The fruit order and drops are scripted; the physics and rules are the normal ones. Playback is sped up until the last drops. Press Demo again to replay.</p>
 } @else {
   <p class="hint">The AI is playing — the game and the AI both run right here in your browser (no server). Switch back any time to play yourself.</p>
 }

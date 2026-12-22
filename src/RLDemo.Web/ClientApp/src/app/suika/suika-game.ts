@@ -61,7 +61,12 @@ export class SuikaGame {
   /** When set, big-merge screen shake and the watermelon flash are suppressed (accessibility). */
   reduceMotion = false;
 
+  /** Called when two watermelons merge. */
+  onWatermelonPair: (() => void) | null = null;
+
   private aboveLineSeconds = 0;
+  /** Position in {@link scriptedTiers}. */
+  private scriptIndex = 0;
   /**
    * Set by the first user gesture. Music must never start before it: an AudioContext created without a
    * gesture stays suspended, and the first landing thud's resume() would then wake a drone that the
@@ -69,7 +74,14 @@ export class SuikaGame {
    */
   private audioUnlocked = false;
 
-  constructor(private readonly audio: SuikaAudio) {
+  /**
+   * With `scriptedTiers` the fruit come in that order instead of at random (the demo), and nothing is
+   * read from or written to `localStorage`, so the player's own game and high score stay untouched.
+   */
+  constructor(
+    private readonly audio: SuikaAudio,
+    private readonly scriptedTiers: readonly number[] | null = null,
+  ) {
     this.migrateLegacyKeys();
     this.highScore = this.getInt(SCORE_KEY, 0);
     this.themeIndex = Math.min(THEMES.length - 1, Math.max(0, this.getInt(THEME_KEY, 0)));
@@ -114,8 +126,9 @@ export class SuikaGame {
     this.cooldownRemaining = 0;
     this.aboveLineSeconds = 0;
     this.dangerActive = false;
-    this.currentTier = this.randomDroppable();
-    this.nextTier = this.randomDroppable();
+    this.scriptIndex = 0;
+    this.currentTier = this.takeTier();
+    this.nextTier = this.takeTier();
     this.aimXPx = FruitWorld.ContainerWidthPx / 2;
   }
 
@@ -130,7 +143,7 @@ export class SuikaGame {
     if (!this.canDrop) return false;
     this.world.spawnFruit(this.currentTier, this.aimXPx, SuikaGame.heldYPx(this.currentTier));
     this.currentTier = this.nextTier;
-    this.nextTier = this.randomDroppable();
+    this.nextTier = this.takeTier();
     this.cooldownRemaining = SuikaGame.DropCooldownSeconds;
     this.aimTo(this.aimXPx); // re-clamp for the new (possibly larger) current fruit
     this.saveSnapshot();
@@ -198,6 +211,7 @@ export class SuikaGame {
     const watermelonPair = e.resultTier === null; // two watermelons → the climax
     this.effects.burst(e.xPx, e.yPx, e.points, byTier(e.sourceTier).color, watermelonPair ? 18 : 0);
     if (!this.muted) this.audio.playMerge(e.resultTier ?? e.sourceTier);
+    if (watermelonPair) this.onWatermelonPair?.();
 
     if (!this.reduceMotion) {
       if (watermelonPair) {
@@ -213,7 +227,8 @@ export class SuikaGame {
     if (!this.muted) this.audio.playLand(impact);
   }
 
-  private randomDroppable(): number {
+  private takeTier(): number {
+    if (this.scriptedTiers) return this.scriptedTiers[this.scriptIndex++] ?? 1; // past the end: never dropped
     return DROPPABLE[Math.floor(Math.random() * DROPPABLE.length)].tier;
   }
 
@@ -273,6 +288,7 @@ export class SuikaGame {
   }
 
   private get(key: string): string | null {
+    if (this.scriptedTiers) return null;
     try {
       return localStorage.getItem(key);
     } catch {
@@ -281,6 +297,7 @@ export class SuikaGame {
   }
 
   private set(key: string, value: string): void {
+    if (this.scriptedTiers) return;
     try {
       localStorage.setItem(key, value);
     } catch {
@@ -289,6 +306,7 @@ export class SuikaGame {
   }
 
   private remove(key: string): void {
+    if (this.scriptedTiers) return;
     try {
       localStorage.removeItem(key);
     } catch {
