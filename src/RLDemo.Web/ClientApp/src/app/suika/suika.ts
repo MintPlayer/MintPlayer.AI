@@ -101,6 +101,7 @@ export class Suika implements AfterViewInit {
   protected startDemo(): void {
     this.demo = new SuikaDemo(this.audio);
     this.demo.game.muted = this.game.muted;
+    this.demo.game.highScore = this.game.highScore; // display only: the demo can't change it
     this.demo.game.themeIndex = this.game.themeIndex;
     this.demo.game.colorblindLabels = this.game.colorblindLabels;
     this.demo.game.musicOn = this.game.musicOn; // only so the toolbar shows the right state

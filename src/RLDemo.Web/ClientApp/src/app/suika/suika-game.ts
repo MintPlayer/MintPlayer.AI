@@ -203,7 +203,7 @@ export class SuikaGame {
 
   private onMerged(e: MergeEvent): void {
     this.score += e.points;
-    if (this.score > this.highScore) {
+    if (!this.scriptedTiers && this.score > this.highScore) { // a scripted game never sets a high score
       this.highScore = this.score;
       this.setInt(SCORE_KEY, this.highScore);
     }
