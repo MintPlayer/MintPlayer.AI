@@ -2,6 +2,7 @@ import { AfterViewInit, Component, DestroyRef, ElementRef, NgZone, inject, signa
 import { Color } from '@mintplayer/ng-bootstrap';
 import { BsButtonTypeDirective } from '@mintplayer/ng-bootstrap/button-type';
 import { SuikaAudio } from './suika-audio';
+import { SuikaDemo } from './suika-demo';
 import { SuikaDirector } from './suika-director';
 import { SuikaGame, GamePhase } from './suika-game';
 import { HudButton, hitTest, render, renderFrame, surfaceToContainerX } from './suika-render';
@@ -38,10 +39,14 @@ export class Suika implements AfterViewInit {
 
   protected readonly colors = Color;
   protected readonly isFullscreen = signal(false);
-  /** 'human' = play locally; 'watch' = the AI plays — physics + net + search all run in the browser (M32). */
-  protected readonly mode = signal<'human' | 'watch'>('human');
+  /**
+   * 'human' = play locally; 'watch' = the AI plays — physics + net + search all run in the browser (M32);
+   * 'demo' = a scripted game that ends with two watermelons merging.
+   */
+  protected readonly mode = signal<'human' | 'watch' | 'demo'>('human');
   // The client-side AI game (created on first watch; the trained net loads itself). No server, no WebSocket.
   private director: SuikaDirector | null = null;
+  private demo: SuikaDemo | null = null;
 
   /** "New game" is two-step: the first tap arms it, a second tap within {@link RestartConfirmMs} restarts. */
   protected readonly restartArmed = signal(false);
@@ -92,6 +97,20 @@ export class Suika implements AfterViewInit {
     }
   }
 
+  /** Start the two-watermelon demo from the beginning; pressing it again replays it. */
+  protected startDemo(): void {
+    this.demo = new SuikaDemo(this.audio);
+    this.demo.game.muted = this.game.muted;
+    this.demo.game.highScore = this.game.highScore; // display only: the demo can't change it
+    this.demo.game.themeIndex = this.game.themeIndex;
+    this.demo.game.colorblindLabels = this.game.colorblindLabels;
+    this.demo.game.musicOn = this.game.musicOn; // only so the toolbar shows the right state
+    this.accumulator = 0;
+    this.lastMs = 0;
+    this.mode.set('demo');
+    void this.wakeLock.acquire();
+  }
+
   protected onRestartClick(): void {
     clearTimeout(this.restartDisarmTimer);
     if (!this.restartArmed()) {
@@ -113,6 +132,12 @@ export class Suika implements AfterViewInit {
       while (this.accumulator >= Suika.Step) {
         this.game.step(Suika.Step);
         this.accumulator -= Suika.Step;
+      }
+    } else if (this.mode() === 'demo') {
+      this.accumulator += dt * (this.demo?.speed ?? 1);
+      while (this.accumulator >= SuikaDemo.Step) {
+        this.demo?.step();
+        this.accumulator -= SuikaDemo.Step;
       }
     } else {
       this.director?.update(dt); // watch mode: the browser runs the AI game locally
@@ -142,7 +167,7 @@ export class Suika implements AfterViewInit {
         this.ctx.fillRect(0, 0, cssW, cssH); // loading…
       }
     } else {
-      render(this.ctx, this.game, cssW, cssH);
+      render(this.ctx, this.mode() === 'demo' && this.demo ? this.demo.game : this.game, cssW, cssH);
     }
   }
 
