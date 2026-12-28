@@ -282,15 +282,14 @@ internal sealed class DeviceGraph : IDisposable
                     });
                     break;
                 }
-                // Rows of a pixel row each would need the height; any even division does.
                 var (width, height) = RowsOf(norm.Pixels);
                 Slot normalized = Allocate(node), mean = Allocate(norm.Channels), variance = Allocate(norm.Channels), rows = Allocate((long)_batch * norm.Channels * height);
                 float count = (float)_batch * norm.Pixels;
                 _steps.Add(() =>
                 {
-                    _backend.SumRows(View(from), View(from), View(rows), width, IlgpuBackend.RowSum.Values);
+                    _backend.SumRows(View(from), View(from), View(rows), width, height, IlgpuBackend.RowSum.Values);
                     _backend.SumChannels(View(rows), View(mean), height, 1f / count);
-                    _backend.SumRows(View(from), View(mean), View(rows), width, IlgpuBackend.RowSum.SquaredDistance, norm.Channels, height);
+                    _backend.SumRows(View(from), View(mean), View(rows), width, height, IlgpuBackend.RowSum.SquaredDistance, norm.Channels);
                     _backend.SumChannels(View(rows), View(variance), height, 1f / count);
                     _backend.MoveStatistics(View(mean), View(variance), runningMean(), runningVariance(), norm.Momentum, count / (count - 1f));
                     _backend.Normalize(View(from), View(mean), View(variance), View(normalized), norm.Pixels, norm.Epsilon);
@@ -349,9 +348,9 @@ internal sealed class DeviceGraph : IDisposable
                 bool further = NeedsGradient(x);
                 _steps.Add(() =>
                 {
-                    _backend.SumRows(View(d), View(d), View(rows), width, IlgpuBackend.RowSum.Values);
+                    _backend.SumRows(View(d), View(d), View(rows), width, height, IlgpuBackend.RowSum.Values);
                     _backend.SumChannels(View(rows), dBeta, height, 1f);
-                    _backend.SumRows(View(d), View(normalized), View(rows), width, IlgpuBackend.RowSum.Products);
+                    _backend.SumRows(View(d), View(normalized), View(rows), width, height, IlgpuBackend.RowSum.Products);
                     _backend.SumChannels(View(rows), dGamma, height, 1f);
                     if (further) _backend.NormBackward(View(d), View(normalized), gamma(), View(variance), dGamma, dBeta, norm.Pixels, norm.Epsilon, (float)_batch * norm.Pixels);
                 });
@@ -376,7 +375,7 @@ internal sealed class DeviceGraph : IDisposable
         var rows = Allocate((long)_batch * g.OutC * height);
         _steps.Add(() =>
         {
-            _backend.SumRows(View(d), View(d), View(rows), width, IlgpuBackend.RowSum.Values);
+            _backend.SumRows(View(d), View(d), View(rows), width, height, IlgpuBackend.RowSum.Values);
             _backend.SumChannels(View(rows), dBias, height, 1f);
         });
         Release(rows);
@@ -435,19 +434,23 @@ internal sealed class DeviceGraph : IDisposable
         else _grads[tensor] = gradient;
     }
 
-    /// <summary>Divides the pixels of an image in equal rows of at most about 128, to add them up in two steps.</summary>
-    private static (int Width, int Height) RowsOf(int pixels)
+    /// <summary>
+    /// Divides the pixels of an image over threads, to add them up in two steps: <c>Height</c> threads that take
+    /// <c>Width</c> pixels each, and then those of a channel in all images. The two steps are made about equally long,
+    /// with threads in multiples of 32 where the image allows it, because so many read memory together.
+    /// </summary>
+    private (int Width, int Height) RowsOf(int pixels)
     {
-        for (int width = Math.Min(128, pixels); width > 1; width--)
-            if (pixels % width == 0) return (width, pixels / width);
-        return (1, pixels);
+        double ideal = Math.Sqrt((double)pixels * _batch);
+        return Enumerable.Range(1, pixels).Where(width => pixels % width == 0).Select(width => (Width: width, Height: pixels / width))
+            .OrderBy(r => r.Height % 32 == 0 ? 0 : 1).ThenBy(r => Math.Abs(Math.Log(r.Width / ideal))).First();
     }
 
-    /// <summary>One number out of many: rows of 1024, blocks of 64 rows, and those.</summary>
+    /// <summary>One number out of many: threads that take 1024 each, then 64 of those, and then what is left.</summary>
     internal void Total(V values, V rows, V blocks, V total, IlgpuBackend.RowSum what, float scale)
     {
-        _backend.SumRows(values, values, rows, 1024, what);
-        _backend.SumRows(rows, rows, blocks, 64, IlgpuBackend.RowSum.Values);
+        _backend.SumRows(values, values, rows, 1024, (int)rows.Length, what);
+        _backend.SumRows(rows, rows, blocks, 64, (int)blocks.Length, IlgpuBackend.RowSum.Values);
         _backend.SumChannels(blocks, total, (int)blocks.Length, scale);
     }
 }

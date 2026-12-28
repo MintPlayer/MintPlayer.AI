@@ -230,17 +230,19 @@ public sealed partial class IlgpuBackend
     internal enum RowSum { Values, Squares, Products, SquaredDistance }
 
     /// <summary>
-    /// Adds up rows of <paramref name="width"/> numbers: x, x², x·y, or (x − y[channel])², where a channel is
-    /// <paramref name="height"/> rows. In rows and then in total, a sum of many millions stays exact enough in 32 bits.
+    /// The first step of adding up: <paramref name="height"/> threads share a block of width · height numbers (an image
+    /// of one channel), and each takes every height-th of them. So neighbours read neighbouring numbers, which a card
+    /// fetches at once; a thread with a row of its own takes many times as long. They add x, x², x·y, or
+    /// (x − y[channel])². In two steps, a sum of many millions stays exact enough in 32 bits.
     /// </summary>
-    internal void SumRows(V x, V y, V rows, int width, RowSum what, int channels = 1, int height = 1)
+    internal void SumRows(V x, V y, V rows, int width, int height, RowSum what, int channels = 1)
         => Kernel(nameof(SumRows), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, int, int, Index2D>(SumRows_Kernel))((int)rows.Length, x, y, rows, width, (int)what, new Index2D(channels, height));
 
     private static void SumRows_Kernel(Index1D row, V x, V y, V rows, int width, int what, Index2D sizes)
     {
-        int from = row * width, to = XMath.Min(from + width, x.IntLength);
-        float s = 0f, mean = what == (int)RowSum.SquaredDistance ? y[row / sizes.Y % sizes.X] : 0f;
-        for (int i = from; i < to; i++)
+        int block = row / sizes.Y, from = block * sizes.Y * width + row % sizes.Y, to = XMath.Min((block + 1) * sizes.Y * width, x.IntLength);
+        float s = 0f, mean = what == (int)RowSum.SquaredDistance ? y[block % sizes.X] : 0f;
+        for (int i = from; i < to; i += sizes.Y)
         {
             float v = x[i];
             s += what == (int)RowSum.Values ? v : what == (int)RowSum.Squares ? v * v : what == (int)RowSum.Products ? v * y[i] : (v - mean) * (v - mean);
@@ -283,7 +285,28 @@ public sealed partial class IlgpuBackend
     }
 
     internal void DepthwiseInput(V dy, V weight, V dx, ConvGeometry g)
-        => Kernel(nameof(DepthwiseInput), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseInput_Kernel))((int)dx.Length, dy, weight, dx, g);
+    {
+        // Without a stride no thread has to find out whether an output saw its pixel, which costs more than the sum itself.
+        if (g.SH == 1 && g.SW == 1) Kernel("DepthwiseInputDense", acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseInputDense_Kernel))((int)dx.Length, dy, weight, dx, g);
+        else Kernel(nameof(DepthwiseInput), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseInput_Kernel))((int)dx.Length, dy, weight, dx, g);
+    }
+
+    private static void DepthwiseInputDense_Kernel(Index1D i, V dy, V weight, V dx, ConvGeometry g)
+    {
+        int pixel = i % g.InPixels, at = i / g.InPixels, channel = at % g.InC, h0 = pixel / g.InW + g.PH, w0 = pixel % g.InW + g.PW;
+        float s = 0f;
+        for (int kh = 0; kh < g.KH; kh++)
+        {
+            int h = h0 - kh * g.DH;
+            if (h < 0 || h >= g.OutH) continue;
+            for (int kw = 0; kw < g.KW; kw++)
+            {
+                int w = w0 - kw * g.DW;
+                if (w >= 0 && w < g.OutW) s += dy[(at * g.OutH + h) * g.OutW + w] * weight[(channel * g.KH + kh) * g.KW + kw];
+            }
+        }
+        dx[i] = s;
+    }
 
     private static void DepthwiseInput_Kernel(Index1D i, V dy, V weight, V dx, ConvGeometry g)
     {
