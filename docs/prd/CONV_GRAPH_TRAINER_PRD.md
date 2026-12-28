@@ -182,7 +182,7 @@ worthless anyway. S5, M76.0 to M76.3 and all CI tests need no card and can go fi
 
 | | Question | Method | Decides |
 |---|---|---|---|
-| **S1** | Do `exp` and `log` compile and run on CUDA with ILGPU 1.5.3? | One BCE kernel three ways: ILGPU.Algorithms; our own polynomial `exp`/`log1p`; loss on the host (13.6 MB each way) | How the loss runs (Q1) |
+| **S1** | Do `exp` and `log` compile and run on CUDA with ILGPU 1.5.3? | One BCE kernel with ILGPU.Algorithms, over the whole range of inputs, against .NET; the loss on the host (13.6 MB each way) for comparison | Whether D7 holds |
 | **S2** | How fast is a 1x1 layer, and its weight gradient above all? | 80→160 at batch 16: today's GEMM against the sum in parts | The kernel for 67% of the work |
 | **S3** | How fast are depthwise 5x5 (dilation 8) and 1x49, and the 3x9 layer? | Direct kernels; for 3x9 also im2col in slices | The other 30% |
 | **S4** | **The trial #70 asks for:** one block both ways | *Recorded plan:* reused slices. *Device tensor:* the same kernels, a new buffer per operation, everything kept until the backward pass ends. This imitates F.1 without rewriting `Tensor`. Measure step time and peak memory | Direction 1 or 2; recorded at F.1 in `OPTIMIZATIONS.md` |
@@ -190,8 +190,9 @@ worthless anyway. S5, M76.0 to M76.3 and all CI tests need no card and can go fi
 | **S6** | *Only if S5 is above 5 GB, or if time is left:* does `Half` work in ILGPU kernels? | The 1x1 kernel in half precision, with loss scaling in mind | The optional item of #70 |
 
 **When to stop and ask.** A lower bound: forward and backward are about 222 thousand million multiplications, or
-about 0.22 s per step at the 2 TFLOP/s measured for the GEMM. **If S2 and S3 together predict more than 2 s per
-step** (about six times PyTorch), stop after #69 and discuss with the owner before building the compiler.
+about 0.22 s per step at the 2 TFLOP/s measured for the GEMM. **If S2 and S3 together predict more than 5 s per
+step** (D8), stop after #69 and discuss with the owner before building the compiler. Measure again as soon as one
+whole block trains, with the same limit.
 
 ## 7. Tests
 
@@ -224,26 +225,42 @@ As usual here: type-check and targeted tests along the way, the full suite once 
 | **M76.3** | Operation descriptors and the recorder | #70 |
 | **M76.4** | Kernels, lifetimes and slices, `DeviceGraphTrainer` | #70 |
 | **M76.5** | Save and continue | #70 |
-| **M76.6** | Full network in the Bench tool: step time and memory on the 3060; docs (`ARCHITECTURE.md`, `OPTIMIZATIONS.md`, `PLAN.md`) | both |
+| **M76.6** | ONNX: write and read (D3), checked with ONNX's own checker and against PyTorch | #69 |
+| **M76.7** | Windows, notes and scoring in Polyglot, next to the front end (D5) | #73 |
+| **M76.8** | Reading and mixing clips, the Mintbeats campaign in the Lab tool (D1, D2) | #70 |
+| **M76.9** | The full network on the 3060: step time, memory, and the loss of a short run beside PyTorch; docs (`ARCHITECTURE.md`, `OPTIMIZATIONS.md`, `PLAN.md`, `PRD.md` §3) | all |
+| **M76.10** | With the owner: the Polyglot code to Spark, published; this pull request switches to the package (D6) | #73 |
 
 ## 9. Scope
 
 **Out:**
 
-- Making practice material: mixing, detuning, room echo, noise, reading sound files, notes into targets. The front
-  end itself (#73) is **in**, by decision of the owner on 2026-12-28.
+- Composing the clips and playing them through the instrument bank (D2).
 - Comparing results with PyTorch training, which #69 calls a separate issue.
 - Moving the chess and cube trainers to the new way, and fixing P.2 for them.
 - Several GPUs; running the network in a browser.
 
-**Questions for the owner:**
+### Decisions of the owner (2026-12-28)
 
-- **Q1. May the loss use `exp`/`log` on the card?** The repo keeps them off on purpose. *Proposal:* yes, with our own
-  polynomial kernel, so that no dependency is added. If S1 shows that the host loss costs little, keep it there and
-  accept that logits leave the card.
-- **Q2. Is 2 s per step the right point to stop?** *Proposal:* yes, as in §6.
-- **Q3. Half precision only when memory forces it?** *Proposal:* yes. It needs loss scaling, which is extra state to
-  save and test.
+These go before anything above that says otherwise.
+
+| | Decision |
+|---|---|
+| **D1. Finished when** | Mintbeats really trains in C#: practice material, a campaign in the Lab tool, export for the browser. Python leads for now; in the end C# must be able to do the same. So a changed network must cost a new definition, not new kernels. The full comparison with PyTorch stays in #71 |
+| **D2. Practice material** | C# reads the finished clips (`.pcm` and `.json`) and does the mixing itself: levels, sliding pitch, room, distortion, noise, tilt, targets. Making the clips stays in Node. Each set of clips gets a description with a version, and an unknown version is refused |
+| **D3. Exchange** | **ONNX**, read and written from C#, between Python, C# and the browser. This changes the non-goal "ONNX export" of `PRD.md` §3 |
+| **D4. Checkpoints** | `.ckpt` stays, for stopping and continuing and for the games. Mintbeats writes both at the same save, each with the step count |
+| **D5. Score** | The full score in C#. The code is written **once, in Polyglot**: front end, windows, notes, scoring |
+| **D6. Where that code lives** | First here, in a project without ties to the rest, checked against Python and against today's `notes.ts` and `score.ts`. Once correct, it moves to Spark as a published package, and this pull request switches to the package before it is merged |
+| **D7. Loss on the card** | With **ILGPU.Algorithms**, pinned to the version of ILGPU. The chess and cube parity tests must pass with it switched on. The fallback is the loss on the host |
+| **D8. When to stop** | A predicted or measured step above **5 s** (about 14 hours for 10,400 steps) |
+| **D9. Half precision** | Only if memory runs short |
+
+**Measured for D3** (PyTorch 2.9.1, a small copy of the network, CPU): exported in evaluation mode with
+`training=PRESERVE` and without constant folding, one file holds the unfused network in a form that can run; every
+number comes back bit for bit, and the output differs by at most 2.1e-7. Two traps, each of which needs a test:
+the ordinary evaluation export **merges the first convolution with its BatchNorm**, so refuse such a file for
+training; and tensors with equal values are stored once behind an `Identity`, so the reader must follow those.
 
 ## 10. Results of the spikes
 
