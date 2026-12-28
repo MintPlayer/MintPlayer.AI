@@ -24,13 +24,27 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="MintPlayer.Polyglot.MSBuild" Version="0.10.1" PrivateAssets="all" />
+    <PackageReference Include="MintPlayer.Polyglot.MSBuild" Version="0.11.0" PrivateAssets="all" />
     <PackageReference Include="MintPlayer.SourceGenerators" Version="10.20.0">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <PackageReference Include="MintPlayer.SourceGenerators.Attributes" Version="10.20.0" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.10" />
+  </ItemGroup>
+
+  <!-- Since Polyglot 0.11 a generated type lives in the namespace of its folder (<Game>/polyglot, below the `sourceRoot`
+       of pgconfig.json). The Pg names are unique, so the facades use them without a namespace. -->
+  <ItemGroup>
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.BlockDude.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.Chess.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.CrazyFruits.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.Draughts.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.LunarLockout.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.MountainCar.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.Snake.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.Suika.Polyglot" />
+    <Using Include="MintPlayer.AI.ReinforcementLearning.Environments.Tetris.Polyglot" />
   </ItemGroup>
 
   <!-- The generated solver types (PgSuikaWorld etc.) are internal; the public SuikaWorld facade wraps

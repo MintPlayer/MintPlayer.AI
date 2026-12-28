@@ -3,6 +3,7 @@
     "csharp",
     "typescript"
   ],
+  "sourceRoot": "src",
   "include": [
     {
       "pattern": "src/MintPlayer.AI.ReinforcementLearning.Environments/BlockDude/polyglot/blockdude_solver.pg",

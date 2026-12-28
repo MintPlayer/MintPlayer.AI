@@ -38,10 +38,10 @@ public sealed class CrazyFruitsBoard
     public int Reshuffles => _core.reshuffles;
 
     /// <summary>Fruit type (1..6; 0 for the colorless bomb) at row-major <paramref name="cell"/>.</summary>
-    public int Fruit(int cell) => PolyglotProgram.cfFruitOf(_core.grid[cell]);
+    public int Fruit(int cell) => CrazyfruitsSolverModule.cfFruitOf(_core.grid[cell]);
 
     /// <summary>Special kind at <paramref name="cell"/>: 0 none · 1 stripedH · 2 stripedV · 3 wrapped · 4 bomb.</summary>
-    public int Kind(int cell) => PolyglotProgram.cfKindOf(_core.grid[cell]);
+    public int Kind(int cell) => CrazyfruitsSolverModule.cfKindOf(_core.grid[cell]);
 
     /// <summary>Raw packed value (kind·16 + type) at <paramref name="cell"/> — for tests/serialization.</summary>
     public int Packed(int cell) => _core.grid[cell];

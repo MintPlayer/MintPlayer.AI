@@ -258,7 +258,7 @@ class PgSuikaWorld {
     obs.add(clamp01(minTop / Height))                    // highest surface (0 = pile at the very top)
 
     // The two biggest fruit's (x, y, tier) — absolute positions the skyline collapses (buried big fruit).
-    // Tracked by body index (-1 = none) rather than nullable refs (keeps the codegen on the safe path).
+    // Tracked by body index (-1 = none).
     var big1: i32 = -1
     var big2: i32 = -1
     for i in 0..this.bodies.count {
@@ -554,7 +554,7 @@ class PgSuikaWorld {
 // arrays. Q(s,a) = A(s,a) + (V(s) − mean_a A(s,a)); ReLU trunk; heads have no activation. Noise is off at
 // inference, so a noisy net's mean weights load exactly like a plain net's (sigma tensors are skipped).
 // Trunk weights/biases are stored FLAT (all layers concatenated in order) with per-layer offsets computed from
-// `hidden` — a single List<f64> avoids nested-generic (List<List<f64>>) parameters, which the transpiler mishandles.
+// `hidden`, the way the checkpoint parsers deliver them.
 class PgDuelingNet {
   var inputSize: i32
   var actions: i32

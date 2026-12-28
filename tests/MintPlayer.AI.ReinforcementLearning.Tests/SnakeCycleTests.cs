@@ -12,7 +12,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Tests;
 public class SnakeCycleTests
 {
     private static PgSnakeEnv Core(SnakeEnv e) =>
-        (global::PgSnakeEnv)typeof(SnakeEnv).GetField("_core", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(e)!;
+        (PgSnakeEnv)typeof(SnakeEnv).GetField("_core", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(e)!;
 
     // An all-zero-weight net (Q ≡ 0 for every action): the chooser degrades to the pure furthest-safe-shortcut
     // rule, so the structural guarantees are tested without depending on the trained checkpoint file.
