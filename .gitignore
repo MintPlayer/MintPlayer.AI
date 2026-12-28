@@ -16,7 +16,7 @@ coverage*.xml
 # `dotnet test --results-directory coverage` output (CI coverage collection)
 coverage/
 # The .pg union report: the Polyglot twins' TypeScript coverage projected onto their .pg sources
-# (tools/pg_coverage_remap.mjs). A CI artefact, like everything else under coverage/.
+# (`polyglot coverage remap`). A CI artefact, like everything else under coverage/.
 coverage-pg/
 
 ## Node / Angular
@@ -64,6 +64,3 @@ src/RLDemo.Web/wwwroot/levels/
 
 # Python bytecode from the level-pack importer tools.
 __pycache__/
-
-# M63.7: the TS-side .pg cobertura produced by tools/pg_coverage_remap.mjs in CI.
-coverage-ts/
