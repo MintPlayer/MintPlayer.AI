@@ -598,7 +598,7 @@ physics; the facades hold only host glue (events, rendering hooks, RNG, state I/
 [`prd/POLYGLOT_SUIKA_PRD.md`](prd/POLYGLOT_SUIKA_PRD.md).
 
 **Writing `.pg` — toolchain and conventions** (all 7 solvers: chess, crazyfruits, draughts, suika,
-mountaincar, snake, tetris). The pin is **`MintPlayer.Polyglot.MSBuild` 0.11.0**.
+mountaincar, snake, tetris). The pin is **`MintPlayer.Polyglot.MSBuild` 0.12.0**.
 
 - **Constructors are `constructor(...)`, never `init(...)`** (renamed upstream in v0.9.8; the repo migrated
   2026-08-30). A stray `init(` fails with a misleading `expected a member` pointing at the *following* line —
