@@ -42,6 +42,14 @@ jobs:
     - name: Build
       run: dotnet build --configuration Release --no-restore -p:EnableSpaBuilder=false
 
+    # Before the .NET tests: one of them runs the TypeScript of the note hearing library.
+    - name: Setup Node
+      uses: actions/setup-node@v5
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: src/RLDemo.Web/ClientApp/package-lock.json
+
     - name: Test
       # --no-build (already here since #43's timing pass) is what keeps coverage honest AND fast:
       # without it dotnet test silently rebuilds and measures that second build instead of the
@@ -100,13 +108,6 @@ jobs:
     # The .NET steps skip the SPA (EnableSpaBuilder=false). Build the Angular app explicitly so a
     # broken ClientApp fails the PR — not the post-merge Docker build. Same command prod ships
     # (Dockerfile stage 1 `npm run build`), on the same Node major (node:22-alpine).
-    - name: Setup Node
-      uses: actions/setup-node@v5
-      with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: src/RLDemo.Web/ClientApp/package-lock.json
-
     - name: Build Angular app
       working-directory: src/RLDemo.Web/ClientApp
       run: npm ci && npm run build

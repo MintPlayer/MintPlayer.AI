@@ -6,131 +6,131 @@ using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 
-/// <summary>
-/// Where the numbers of one matrix product are. The kernel asks for each element of a and b, so an image can be read as
-/// the matrix that a convolution makes of it, without writing that matrix (im2col) to memory first.
-/// A product has parts, which are calculated side by side.
-/// </summary>
-internal interface IProductLayout
-{
-    int Rows { get; }
-    int Cols { get; }
-    int Reduction(int part);
-    float A(V a, int part, int row, int k);
-    float B(V b, int part, int k, int col);
-    /// <summary>Added to a row (the bias of a convolution).</summary>
-    float Start(V bias, int row);
-    /// <summary>Where the outcome goes, or below 0 for nowhere.</summary>
-    int Target(int part, int row, int col);
-}
-
-/// <summary>Plain numbers in rows and columns; all that a 1x1 convolution needs. With pieces, a part is one piece of the sum of one image.</summary>
-internal readonly struct StridedLayout(int rows, int cols, int red, int aRow, int aCol, int aImage, int bRow, int bCol, int bImage, int partSize, bool bias, int pieces = 1, int chunk = 0) : IProductLayout
-{
-    private readonly int _red = red, _aRow = aRow, _aCol = aCol, _aImage = aImage, _bRow = bRow, _bCol = bCol, _bImage = bImage, _partSize = partSize, _bias = bias ? 1 : 0, _pieces = pieces, _chunk = chunk;
-    public int Rows { get; } = rows;
-    public int Cols { get; } = cols;
-    public int Reduction(int part) => _pieces == 1 ? _red : XMath.Min(_chunk, _red - part % _pieces * _chunk);
-    public float A(V a, int part, int row, int k) => a[part / _pieces * _aImage + row * _aRow + (part % _pieces * _chunk + k) * _aCol];
-    public float B(V b, int part, int k, int col) => b[part / _pieces * _bImage + (part % _pieces * _chunk + k) * _bRow + col * _bCol];
-    public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
-    public int Target(int part, int row, int col) => part * _partSize + row * Cols + col;
-}
-
-/// <summary>The sizes of a convolution in a form that a kernel can take.</summary>
-internal readonly struct ConvGeometry(Conv2DShape s)
-{
-    public readonly int InC = s.InC, InH = s.InH, InW = s.InW, OutC = s.OutC, KH = s.KH, KW = s.KW, SH = s.StrideH, SW = s.StrideW, PH = s.PadH, PW = s.PadW, DH = s.DilationH, DW = s.DilationW, OutH = s.OutH, OutW = s.OutW;
-    public int InPixels => InH * InW;
-    public int OutPixels => OutH * OutW;
-    public int Taps => InC * KH * KW;
-
-    /// <summary>What weight <paramref name="tap"/> sees for one pixel of the output: 0 outside the image.</summary>
-    public float Seen(V x, int image, int tap, int pixel)
-    {
-        int h = pixel / OutW * SH - PH + tap / KW % KH * DH, w = pixel % OutW * SW - PW + tap % KW * DW;
-        return h >= 0 && h < InH && w >= 0 && w < InW ? x[((image * InC + tap / (KH * KW)) * InH + h) * InW + w] : 0f;
-    }
-}
-
-/// <summary>y[channel, pixel] = Σ weight[tap, channel] · seen(tap, pixel) + bias. A part is an image.</summary>
-internal readonly struct ConvForwardLayout(ConvGeometry g) : IProductLayout
-{
-    private readonly ConvGeometry _g = g;
-    public int Rows => _g.OutC;
-    public int Cols => _g.OutPixels;
-    public int Reduction(int part) => _g.Taps;
-    public float A(V weight, int part, int row, int k) => weight[k * _g.OutC + row];
-    public float B(V x, int part, int k, int col) => _g.Seen(x, part, k, col);
-    public float Start(V bias, int row) => bias[row];
-    public int Target(int part, int row, int col) => (part * _g.OutC + row) * _g.OutPixels + col;
-}
-
-/// <summary>dWeight[tap, channel] = Σ seen(tap, pixel) · dy[channel, pixel], a piece of an image in each part; the parts are added up afterwards.</summary>
-internal readonly struct ConvWeightLayout(ConvGeometry g, int pieces, int chunk) : IProductLayout
-{
-    private readonly ConvGeometry _g = g;
-    private readonly int _pieces = pieces, _chunk = chunk;
-    public int Rows => _g.Taps;
-    public int Cols => _g.OutC;
-    public int Reduction(int part) => XMath.Min(_chunk, _g.OutPixels - part % _pieces * _chunk);
-    public float A(V x, int part, int row, int k) => _g.Seen(x, part / _pieces, row, part % _pieces * _chunk + k);
-    public float B(V dy, int part, int k, int col) => dy[(part / _pieces * _g.OutC + col) * _g.OutPixels + part % _pieces * _chunk + k];
-    public float Start(V bias, int row) => 0f;
-    public int Target(int part, int row, int col) => (part * _g.Taps + row) * _g.OutC + col;
-}
-
-/// <summary>
-/// dx[channel, pixel] = Σ over the outputs that saw the pixel. With a stride, a pixel is seen by only some of the
-/// weights, and by which depends on its place within the stride: each such place is a part, and only its weights are summed.
-/// </summary>
-internal readonly struct ConvInputLayout(ConvGeometry g) : IProductLayout
-{
-    private readonly ConvGeometry _g = g;
-    private readonly int _tapsH = (g.KH + g.SH - 1) / g.SH, _tapsW = (g.KW + g.SW - 1) / g.SW, _cellsH = (g.InH + g.SH - 1) / g.SH, _cellsW = (g.InW + g.SW - 1) / g.SW;
-    public int Rows => _g.InC;
-    public int Cols => _cellsH * _cellsW;
-    public int Reduction(int part) => _g.OutC * _tapsH * _tapsW;
-    private int PlaceH(int part) => part % (_g.SH * _g.SW) / _g.SW;
-    private int PlaceW(int part) => part % _g.SW;
-    private int TapH(int part, int k) => (PlaceH(part) + _g.PH) % _g.SH + k / _tapsW % _tapsH * _g.SH;
-    private int TapW(int part, int k) => (PlaceW(part) + _g.PW) % _g.SW + k % _tapsW * _g.SW;
-
-    public float A(V weight, int part, int row, int k)
-    {
-        int h = TapH(part, k), w = TapW(part, k);
-        return h < _g.KH && w < _g.KW ? weight[((row * _g.KH + h) * _g.KW + w) * _g.OutC + k / (_tapsH * _tapsW)] : 0f;
-    }
-
-    public float B(V dy, int part, int k, int col)
-    {
-        int h = col / _cellsW * _g.SH + PlaceH(part) + _g.PH - TapH(part, k) * _g.DH, w = col % _cellsW * _g.SW + PlaceW(part) + _g.PW - TapW(part, k) * _g.DW;
-        if (h < 0 || w < 0) return 0f;
-        h /= _g.SH;
-        w /= _g.SW;
-        return h < _g.OutH && w < _g.OutW ? dy[((part / (_g.SH * _g.SW) * _g.OutC + k / (_tapsH * _tapsW)) * _g.OutH + h) * _g.OutW + w] : 0f;
-    }
-
-    public float Start(V bias, int row) => 0f;
-
-    public int Target(int part, int row, int col)
-    {
-        int h = col / _cellsW * _g.SH + PlaceH(part), w = col % _cellsW * _g.SW + PlaceW(part);
-        return h < _g.InH && w < _g.InW ? ((part / (_g.SH * _g.SW) * _g.InC + row) * _g.InH + h) * _g.InW + w : -1;
-    }
-}
-
-/// <summary>One step of AdamW, with what depends on the step already calculated.</summary>
-internal readonly struct AdamWStep(float learningRate, float shrink, float beta1, float beta2, float epsilon, float correction1, float correction2, float maxNorm)
-{
-    public readonly float LearningRate = learningRate, Shrink = shrink, Beta1 = beta1, Beta2 = beta2, Epsilon = epsilon, Correction1 = correction1, Correction2 = correction2, MaxNorm = maxNorm;
-}
-
 // The kernels of DeviceGraphTrainer (PLAN M76.4). They are compiled when first used, so that whoever never trains such a
-// network does not wait for them. They stay inside IlgpuBackend because coverage measurement skips this class by its
-// name: instrumented kernels do not compile.
+// network does not wait for them. They and the types they use stay inside IlgpuBackend because coverage
+// measurement skips this class by its name: instrumented kernels do not compile.
 public sealed partial class IlgpuBackend
 {
+    /// <summary>
+    /// Where the numbers of one matrix product are. The kernel asks for each element of a and b, so an image can be read as
+    /// the matrix that a convolution makes of it, without writing that matrix (im2col) to memory first.
+    /// A product has parts, which are calculated side by side.
+    /// </summary>
+    internal interface IProductLayout
+    {
+        int Rows { get; }
+        int Cols { get; }
+        int Reduction(int part);
+        float A(V a, int part, int row, int k);
+        float B(V b, int part, int k, int col);
+        /// <summary>Added to a row (the bias of a convolution).</summary>
+        float Start(V bias, int row);
+        /// <summary>Where the outcome goes, or below 0 for nowhere.</summary>
+        int Target(int part, int row, int col);
+    }
+
+    /// <summary>Plain numbers in rows and columns; all that a 1x1 convolution needs. With pieces, a part is one piece of the sum of one image.</summary>
+    internal readonly struct StridedLayout(int rows, int cols, int red, int aRow, int aCol, int aImage, int bRow, int bCol, int bImage, int partSize, bool bias, int pieces = 1, int chunk = 0) : IProductLayout
+    {
+        private readonly int _red = red, _aRow = aRow, _aCol = aCol, _aImage = aImage, _bRow = bRow, _bCol = bCol, _bImage = bImage, _partSize = partSize, _bias = bias ? 1 : 0, _pieces = pieces, _chunk = chunk;
+        public int Rows { get; } = rows;
+        public int Cols { get; } = cols;
+        public int Reduction(int part) => _pieces == 1 ? _red : XMath.Min(_chunk, _red - part % _pieces * _chunk);
+        public float A(V a, int part, int row, int k) => a[part / _pieces * _aImage + row * _aRow + (part % _pieces * _chunk + k) * _aCol];
+        public float B(V b, int part, int k, int col) => b[part / _pieces * _bImage + (part % _pieces * _chunk + k) * _bRow + col * _bCol];
+        public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
+        public int Target(int part, int row, int col) => part * _partSize + row * Cols + col;
+    }
+
+    /// <summary>The sizes of a convolution in a form that a kernel can take.</summary>
+    internal readonly struct ConvGeometry(Conv2DShape s)
+    {
+        public readonly int InC = s.InC, InH = s.InH, InW = s.InW, OutC = s.OutC, KH = s.KH, KW = s.KW, SH = s.StrideH, SW = s.StrideW, PH = s.PadH, PW = s.PadW, DH = s.DilationH, DW = s.DilationW, OutH = s.OutH, OutW = s.OutW;
+        public int InPixels => InH * InW;
+        public int OutPixels => OutH * OutW;
+        public int Taps => InC * KH * KW;
+
+        /// <summary>What weight <paramref name="tap"/> sees for one pixel of the output: 0 outside the image.</summary>
+        public float Seen(V x, int image, int tap, int pixel)
+        {
+            int h = pixel / OutW * SH - PH + tap / KW % KH * DH, w = pixel % OutW * SW - PW + tap % KW * DW;
+            return h >= 0 && h < InH && w >= 0 && w < InW ? x[((image * InC + tap / (KH * KW)) * InH + h) * InW + w] : 0f;
+        }
+    }
+
+    /// <summary>y[channel, pixel] = Σ weight[tap, channel] · seen(tap, pixel) + bias. A part is an image.</summary>
+    internal readonly struct ConvForwardLayout(ConvGeometry g) : IProductLayout
+    {
+        private readonly ConvGeometry _g = g;
+        public int Rows => _g.OutC;
+        public int Cols => _g.OutPixels;
+        public int Reduction(int part) => _g.Taps;
+        public float A(V weight, int part, int row, int k) => weight[k * _g.OutC + row];
+        public float B(V x, int part, int k, int col) => _g.Seen(x, part, k, col);
+        public float Start(V bias, int row) => bias[row];
+        public int Target(int part, int row, int col) => (part * _g.OutC + row) * _g.OutPixels + col;
+    }
+
+    /// <summary>dWeight[tap, channel] = Σ seen(tap, pixel) · dy[channel, pixel], a piece of an image in each part; the parts are added up afterwards.</summary>
+    internal readonly struct ConvWeightLayout(ConvGeometry g, int pieces, int chunk) : IProductLayout
+    {
+        private readonly ConvGeometry _g = g;
+        private readonly int _pieces = pieces, _chunk = chunk;
+        public int Rows => _g.Taps;
+        public int Cols => _g.OutC;
+        public int Reduction(int part) => XMath.Min(_chunk, _g.OutPixels - part % _pieces * _chunk);
+        public float A(V x, int part, int row, int k) => _g.Seen(x, part / _pieces, row, part % _pieces * _chunk + k);
+        public float B(V dy, int part, int k, int col) => dy[(part / _pieces * _g.OutC + col) * _g.OutPixels + part % _pieces * _chunk + k];
+        public float Start(V bias, int row) => 0f;
+        public int Target(int part, int row, int col) => (part * _g.Taps + row) * _g.OutC + col;
+    }
+
+    /// <summary>
+    /// dx[channel, pixel] = Σ over the outputs that saw the pixel. With a stride, a pixel is seen by only some of the
+    /// weights, and by which depends on its place within the stride: each such place is a part, and only its weights are summed.
+    /// </summary>
+    internal readonly struct ConvInputLayout(ConvGeometry g) : IProductLayout
+    {
+        private readonly ConvGeometry _g = g;
+        private readonly int _tapsH = (g.KH + g.SH - 1) / g.SH, _tapsW = (g.KW + g.SW - 1) / g.SW, _cellsH = (g.InH + g.SH - 1) / g.SH, _cellsW = (g.InW + g.SW - 1) / g.SW;
+        public int Rows => _g.InC;
+        public int Cols => _cellsH * _cellsW;
+        public int Reduction(int part) => _g.OutC * _tapsH * _tapsW;
+        private int PlaceH(int part) => part % (_g.SH * _g.SW) / _g.SW;
+        private int PlaceW(int part) => part % _g.SW;
+        private int TapH(int part, int k) => (PlaceH(part) + _g.PH) % _g.SH + k / _tapsW % _tapsH * _g.SH;
+        private int TapW(int part, int k) => (PlaceW(part) + _g.PW) % _g.SW + k % _tapsW * _g.SW;
+
+        public float A(V weight, int part, int row, int k)
+        {
+            int h = TapH(part, k), w = TapW(part, k);
+            return h < _g.KH && w < _g.KW ? weight[((row * _g.KH + h) * _g.KW + w) * _g.OutC + k / (_tapsH * _tapsW)] : 0f;
+        }
+
+        public float B(V dy, int part, int k, int col)
+        {
+            int h = col / _cellsW * _g.SH + PlaceH(part) + _g.PH - TapH(part, k) * _g.DH, w = col % _cellsW * _g.SW + PlaceW(part) + _g.PW - TapW(part, k) * _g.DW;
+            if (h < 0 || w < 0) return 0f;
+            h /= _g.SH;
+            w /= _g.SW;
+            return h < _g.OutH && w < _g.OutW ? dy[((part / (_g.SH * _g.SW) * _g.OutC + k / (_tapsH * _tapsW)) * _g.OutH + h) * _g.OutW + w] : 0f;
+        }
+
+        public float Start(V bias, int row) => 0f;
+
+        public int Target(int part, int row, int col)
+        {
+            int h = col / _cellsW * _g.SH + PlaceH(part), w = col % _cellsW * _g.SW + PlaceW(part);
+            return h < _g.InH && w < _g.InW ? ((part / (_g.SH * _g.SW) * _g.InC + row) * _g.InH + h) * _g.InW + w : -1;
+        }
+    }
+
+    /// <summary>One step of AdamW, with what depends on the step already calculated.</summary>
+    internal readonly struct AdamWStep(float learningRate, float shrink, float beta1, float beta2, float epsilon, float correction1, float correction2, float maxNorm)
+    {
+        public readonly float LearningRate = learningRate, Shrink = shrink, Beta1 = beta1, Beta2 = beta2, Epsilon = epsilon, Correction1 = correction1, Correction2 = correction2, MaxNorm = maxNorm;
+    }
+
     private const int ProductTile = 4, ProductDepth = 8, ProductRows = 80, ProductCols = 64;
     private readonly Dictionary<object, Delegate> _graphKernels = [];
 

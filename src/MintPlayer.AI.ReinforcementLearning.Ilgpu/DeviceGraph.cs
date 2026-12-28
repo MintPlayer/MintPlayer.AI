@@ -1,6 +1,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using static MintPlayer.AI.ReinforcementLearning.Ilgpu.IlgpuBackend;
 using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;

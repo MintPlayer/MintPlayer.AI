@@ -2,6 +2,7 @@ using ILGPU;
 using ILGPU.Runtime;
 using MintPlayer.AI.ReinforcementLearning.Core.Checkpoints;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using static MintPlayer.AI.ReinforcementLearning.Ilgpu.IlgpuBackend;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 
