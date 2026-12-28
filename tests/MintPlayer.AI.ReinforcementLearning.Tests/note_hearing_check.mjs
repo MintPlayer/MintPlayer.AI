@@ -22,6 +22,8 @@ const front = new Front(weights), pictures = golden('sound_picture_golden.json')
 for (const [name, offsets] of [['plain', []], ['tilted', range(309, (i) => 6 * Math.sin(i * 0.05))]])
   near(front.picture(sound, offsets).filter((_, i) => i % pictures.step === 0), pictures[name], 2e-3, `picture ${name}`);
 
+for (const x of [1 / 3, 0.1, 1e-9, 0, 1]) if (NoteFinder.single(x) !== Math.fround(x)) fail(`${x} is not rounded to 32 bits`);
+
 for (const c of golden('notes_golden.json')) {
   let state = c.seed;
   const next = () => (state = (state * 16807) % 2147483647) / 2147483647;

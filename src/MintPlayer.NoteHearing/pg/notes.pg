@@ -118,20 +118,23 @@ class NoteFinder {
     return sorted
   }
 
+  // Rounded to 32 bits, as the app keeps these numbers. A cast alone does that on .NET only (MintPlayer.Polyglot #112).
+  static fn single(x: f64): f64 => (f64)f32.fromBits(f32.toBits((f32)x))
+
   // What the network says begins, and also each key that gets much stronger at once.
   private static fn beginningsIn(notes: List<f64>, onsets: List<f64>, frames: i32): List<f64> {
     let rise = List<f64>()
     var most = 0.0
     var top = 0.0
     for i in 0..(frames * 88) {
-      let r = if i >= 176 { (f64)(f32)Math.max(0.0, notes[i] - Math.max(notes[i - 88], notes[i - 176])) } else { 0.0 }
+      let r = if i >= 176 { NoteFinder.single(Math.max(0.0, notes[i] - Math.max(notes[i - 88], notes[i - 176]))) } else { 0.0 }
       rise.add(r)
       if r > most { most = r }
       if onsets[i] > top { top = onsets[i] }
     }
     for i in 0..rise.count {
       let scaled = if most == 0.0 { 0.0 } else { rise[i] * top / most }
-      rise[i] = (f64)(f32)Math.max(onsets[i], scaled)
+      rise[i] = NoteFinder.single(Math.max(onsets[i], scaled))
     }
     return rise
   }
