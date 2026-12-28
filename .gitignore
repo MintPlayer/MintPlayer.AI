@@ -53,6 +53,8 @@ cube-policy/
 # Polyglot-generated TypeScript twins — emitted by `dotnet build` (pgconfig.json include rules).
 # They must exist on disk for the Angular compile, but are build outputs, not source.
 src/RLDemo.Web/ClientApp/src/app/**/*_solver.ts
+# The parts of the Polyglot library they share (0.11).
+src/RLDemo.Web/ClientApp/src/app/__polyglot_std_*.ts
 # Polyglot 0.10.0 emits a v3 source map beside each TS twin when PolyglotOriginInfo=true (M63).
 # Same status as the twin itself: a build output, never committed.
 src/RLDemo.Web/ClientApp/src/app/**/*_solver.ts.map

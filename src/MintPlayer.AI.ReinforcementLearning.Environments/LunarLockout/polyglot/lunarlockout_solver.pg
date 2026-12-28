@@ -10,72 +10,12 @@
 //     leave the grid.
 //   - You win when the target (red) robot rests on the centre cell.
 //
-// Polyglot notes (PRD §8.3) — the language has NO dictionary, set or queue, and `Array<T>()` cannot be sized:
-//   - the BFS frontier is a `List<i32>` plus an integer head cursor (there is no removeFirst, so never dequeue);
-//   - the visited/index structure is the hand-rolled open-addressing `PgIntMap` below;
-//   - state keys are PACKED INTEGERS, never strings (strings have no ordering and no map, so a string key
-//     degenerates to a linear scan) and never records (record `==` compares List fields BY REFERENCE);
-//   - keys stay inside i32 (30 bits used) because i64 lowers to TypeScript `bigint` — correct but allocating.
+// State keys are PACKED INTEGERS: compact, and inside i32 (30 bits used), because i64 lowers to TypeScript `bigint`,
+// which is correct but allocates.
 
-import { List } from "std.collections"
+import { List, HashMap } from "std.collections"
+import "std.sequences"
 import "std.strings"
-
-// ── Open-addressing i32 -> i32 map (Polyglot has no Dictionary/HashSet) ───────────────────────────────────────
-// Linear probing, power-of-two capacity, never resized: callers size it to ~2x the expected state count so the
-// load factor stays low. `-1` is the empty-slot sentinel, which is safe because every key we store is a packed
-// non-negative integer.
-class PgIntMap {
-  var keys: List<i32>
-  var vals: List<i32>
-  var mask: i32
-  var count: i32
-
-  constructor(capacityPow2: i32) {
-    this.keys = List<i32>()
-    this.vals = List<i32>()
-    for _i in 0..capacityPow2 {
-      this.keys.add(-1)
-      this.vals.add(0)
-    }
-    this.mask = capacityPow2 - 1
-    this.count = 0
-  }
-
-  // 32-bit integer finalizer (the classic xor-multiply-xor mix). Constants fit in i32 so the multiply wraps
-  // identically on .NET and JS (the spec masks integer overflow to the operand width on every target).
-  static fn mix(key: i32): i32 {
-    var h = key
-    h ^= h >> 16
-    h *= 0x45d9f3b
-    h ^= h >> 16
-    h *= 0x45d9f3b
-    h ^= h >> 16
-    return h
-  }
-
-  // Stored value for `key`, or -1 when absent.
-  fn get(key: i32): i32 {
-    var i = mix(key) & this.mask
-    while this.keys[i] != -1 {
-      if this.keys[i] == key { return this.vals[i] }
-      i = (i + 1) & this.mask
-    }
-    return -1
-  }
-
-  // Inserts key -> value when absent. Returns true when it inserted, false when the key was already present.
-  fn add(key: i32, value: i32): bool {
-    var i = mix(key) & this.mask
-    while this.keys[i] != -1 {
-      if this.keys[i] == key { return false }
-      i = (i + 1) & this.mask
-    }
-    this.keys[i] = key
-    this.vals[i] = value
-    this.count += 1
-    return true
-  }
-}
 
 // ── Board ─────────────────────────────────────────────────────────────────────────────────────────────────────
 // `robots[0]` is ALWAYS the target (red) robot; robots[1..] are helpers. Helpers are functionally
@@ -157,20 +97,9 @@ class PgLunarBoard {
     var helpers: List<i32> = List<i32>()
     for i in 1..this.robots.count { helpers.add(this.robots[i]) }
 
-    // Insertion sort — List has no sort, and these arrays are tiny.
-    for i in 1..helpers.count {
-      let v = helpers[i]
-      var j = i - 1
-      while j >= 0 {
-        if helpers[j] <= v { break }
-        helpers[j + 1] = helpers[j]
-        j -= 1
-      }
-      helpers[j + 1] = v
-    }
-
+    let sorted = helpers.sortWith((x, y) => x - y)
     var k = this.robots[0]
-    for i in 0..helpers.count { k = k | (helpers[i] << (5 + i * 5)) }
+    for i in 0..sorted.count { k = k | (sorted[i] << (5 + i * 5)) }
     return k
   }
 
@@ -208,7 +137,7 @@ class PgLunarOracle {
   var keys: List<i32>    // state id -> packed key
   var dist: List<i32>    // state id -> distance to goal, -1 when the goal is unreachable from it
   var optMask: List<i32> // state id -> bitmask of every action that steps one closer to the goal
-  var index: PgIntMap    // packed key -> state id
+  var index: HashMap<i32, i32> // packed key -> state id
   var robotCount: i32
   var truncated: bool
 
@@ -219,9 +148,7 @@ class PgLunarOracle {
     this.robotCount = start.robots.count
     this.truncated = false
 
-    var capacity = 1024
-    while capacity < maxStates * 2 { capacity = capacity << 1 }
-    this.index = PgIntMap(capacity)
+    this.index = HashMap<i32, i32>()
 
     // ── pass 1: forward BFS, recording states and edges ──
     var boards: List<PgLunarBoard> = List<PgLunarBoard>()
@@ -229,7 +156,7 @@ class PgLunarOracle {
     var edgeTo: List<i32> = List<i32>()
     var edgeAction: List<i32> = List<i32>()
 
-    this.index.add(start.key(), 0)
+    this.index.set(start.key(), 0)
     this.keys.add(start.key())
     boards.add(start)
 
@@ -245,17 +172,18 @@ class PgLunarOracle {
         if land < 0 { continue }
         let next = cur.applyAction(a)
         let nk = next.key()
-        var nid = this.index.get(nk)
+        var nid = this.index.get(nk) ?? -1
         if nid < 0 {
           if this.keys.count >= maxStates {
             this.truncated = true
+            this.index.clear()
             this.keys.clear()
             this.dist.clear()
             this.optMask.clear()
             return
           }
           nid = this.keys.count
-          this.index.add(nk, nid)
+          this.index.set(nk, nid)
           this.keys.add(nk)
           boards.add(next)
         }
@@ -328,13 +256,13 @@ class PgLunarOracle {
 
   // Distance to goal for an arbitrary board, or -1 when unreachable/unknown.
   fn distanceOf(board: PgLunarBoard): i32 {
-    let id = this.index.get(board.key())
+    let id = this.index.get(board.key()) ?? -1
     if id < 0 { return -1 }
     return this.dist[id]
   }
 
   fn optimalActionsOf(board: PgLunarBoard): i32 {
-    let id = this.index.get(board.key())
+    let id = this.index.get(board.key()) ?? -1
     if id < 0 { return 0 }
     return this.optMask[id]
   }

@@ -31,7 +31,7 @@ public class SnakeEnvTests
     // is now a facade over the generated PgSnakeEnv; the occupancy lives in the core, not a _occupied HashSet.
     private static HashSet<int> Occupied(SnakeEnv e)
     {
-        var core = (global::PgSnakeEnv)typeof(SnakeEnv).GetField("_core", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(e)!;
+        var core = (PgSnakeEnv)typeof(SnakeEnv).GetField("_core", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(e)!;
         var set = new HashSet<int>();
         for (int i = 0; i < core.occupied.Count; i++)
             if (core.occupied[i]) set.Add(i);

@@ -16,7 +16,8 @@
 >    `init(...)`. The richest example is `Tetris/polyglot/tetris_solver.pg`.
 > 2. **Route the TS twin** — add an `include` entry to the repo-root `pgconfig.json` pointing at
 >    `src/RLDemo.Web/ClientApp/src/app/<game-dir>/<game>_solver`. `dotnet build` emits both C# and TS. The
->    `*_solver.ts` twins are **gitignored build outputs — never edit them**.
+>    `*_solver.ts` twins are **gitignored build outputs — never edit them**. Also add a `<Using>` for the namespace
+>    `…Environments.<Game>.Polyglot` to the Environments and test projects, next to those of the other games.
 > 3. **C# facade + env** beside the `.pg` (`<Game>Board.cs`, `<Game>Env.cs`), delegating rules to the generated
 >    core. Observation built by a **static** method so training and serving are byte-identical.
 > 4. **Campaign** in `Campaigns/<Game>/`, registered in `CampaignServiceCollectionExtensions`, plus a Lab entry

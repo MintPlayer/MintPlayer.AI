@@ -1,0 +1,48 @@
+namespace MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+
+/// <summary>
+/// What made a tensor: the kind of operation and its settings, without the numbers. The autograd does not need it (it
+/// has its closures); it is for code that reads a recorded graph, such as the trainer that compiles one for the GPU.
+/// An operation without a description works as always, but such a reader has to refuse it.
+/// </summary>
+public abstract record TensorOp;
+
+/// <summary>Elementwise sum. Parents: a, b.</summary>
+public sealed record AddOp : TensorOp;
+
+/// <summary>Elementwise max(x, 0). Parent: x.</summary>
+public sealed record ReluOp : TensorOp;
+
+/// <summary>A convolution. Parents: input, weight, bias.</summary>
+public sealed record ConvOp(Conv2DShape Shape, bool Depthwise) : TensorOp;
+
+/// <summary>Normalization per channel. Parents: input, gamma, beta. The statistics are changed by training, and read without it.</summary>
+public sealed record BatchNormOp(int Channels, int Pixels, float Epsilon, float Momentum, bool Training, Tensor RunningMean, Tensor RunningVariance) : TensorOp;
+
+/// <summary>A learned [C, W] added at every row of an image. Parents: input, offset.</summary>
+public sealed record ChannelOffsetOp(int Channels, int Height, int Width) : TensorOp;
+
+/// <summary>Weighted binary cross-entropy on logits, the mean over all elements. Parents: logits, targets, weights.</summary>
+public sealed record BceWithLogitsOp : TensorOp;
+
+/// <summary>The sizes and settings of a 2-D convolution, each per direction (H = rows, W = columns).</summary>
+public readonly record struct Conv2DShape(int InC, int InH, int InW, int OutC, int KH, int KW,
+    int StrideH = 1, int StrideW = 1, int PadH = 0, int PadW = 0, int DilationH = 1, int DilationW = 1)
+{
+    public int OutH => (InH + 2 * PadH - DilationH * (KH - 1) - 1) / StrideH + 1;
+    public int OutW => (InW + 2 * PadW - DilationW * (KW - 1) - 1) / StrideW + 1;
+
+    /// <summary>One pixel in, one pixel out: nothing to gather.</summary>
+    public bool IsPointwise => KH == 1 && KW == 1 && StrideH == 1 && StrideW == 1 && PadH == 0 && PadW == 0;
+
+    internal void Validate(string name)
+    {
+        if (InC < 1 || InH < 1 || InW < 1 || OutC < 1 || KH < 1 || KW < 1)
+            throw new ArgumentException($"{name} needs positive sizes, got {this}.");
+        if (StrideH < 1 || StrideW < 1 || PadH < 0 || PadW < 0 || DilationH < 1 || DilationW < 1)
+            throw new ArgumentException($"{name} needs stride ≥ 1, pad ≥ 0 and dilation ≥ 1, got {this}.");
+        // Before dividing: C# rounds towards zero, so a filter larger than the image could still seem to give one row.
+        if (InH + 2 * PadH < DilationH * (KH - 1) + 1 || InW + 2 * PadW < DilationW * (KW - 1) + 1)
+            throw new ArgumentException($"{name} output size is non-positive; check kernel/stride/pad: {this}.");
+    }
+}

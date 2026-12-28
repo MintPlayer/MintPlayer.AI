@@ -1036,7 +1036,7 @@ class PgCrazyFruits {
 // INFERENCE ONLY — training stays on the SDK. Weights are float32 in the checkpoint; the per-platform parser
 // (C# DuelingQNetCheckpoint / crazyfruits-net.ts — binary I/O stays out of Polyglot) loads them into these
 // f64 arrays. Q(s,a) = A(s,a) + (V(s) − mean_a A(s,a)); ReLU trunk; heads have no activation. Trunk tensors
-// are FLAT (layers concatenated) — nested List<List<f64>> parameters are transpiler-unfriendly.
+// are FLAT (layers concatenated), the way the checkpoint parsers deliver them.
 class PgCfDuelingNet {
   var inputSize: i32
   var actions: i32

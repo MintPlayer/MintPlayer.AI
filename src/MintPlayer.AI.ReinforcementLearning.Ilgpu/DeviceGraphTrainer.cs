@@ -1,0 +1,231 @@
+using ILGPU;
+using ILGPU.Runtime;
+using MintPlayer.AI.ReinforcementLearning.Core.Checkpoints;
+using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using static MintPlayer.AI.ReinforcementLearning.Ilgpu.IlgpuBackend;
+
+namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
+
+/// <summary>How a <see cref="DeviceGraphTrainer"/> learns: AdamW, clipping of the global gradient norm, and a running average of the weights.</summary>
+/// <param name="AverageDecay">0 for no running average.</param>
+/// <param name="ReuseBuffers">False gives every intermediate result memory of its own, to compare with.</param>
+public sealed record DeviceTrainingOptions(float WeightDecay = 1e-2f, float Beta1 = 0.9f, float Beta2 = 0.999f, float Epsilon = 1e-8f,
+    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true);
+
+/// <summary>
+/// Trains a network on the device from a recording of it, so that a new network needs no trainer of its own (PLAN
+/// M76.4). Run the network once with the ordinary operations, on the CPU and with a batch of one, give the loss, and
+/// the graph behind it becomes a fixed list of kernels. Weights, gradients, moments and intermediate results stay on
+/// the device: a batch goes in, and the loss comes out.
+/// <para>
+/// What it can run is what describes itself with a <see cref="TensorOp"/>; anything else is refused when it is made, not
+/// while it runs. The tensors of the recorded network get the trained numbers back with <see cref="CopyToNetwork"/>.
+/// </para>
+/// </summary>
+public sealed class DeviceGraphTrainer : IDisposable
+{
+    private readonly IlgpuBackend _backend;
+    private readonly DeviceTrainingOptions _options;
+    private readonly DeviceGraph _graph;
+    private readonly Tensor[] _stored;
+    private readonly int _trainable;
+    private readonly string _signature;
+    private readonly MemoryBuffer1D<float, Stride1D.Dense> _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm;
+    private int _step, _averageUpdates;
+
+    /// <param name="loss">A recorded <see cref="Tensor.BceWithLogits"/>.</param>
+    /// <param name="inputs">The tensors that change with every batch, in the order in which <see cref="Step"/> gets them.</param>
+    /// <param name="buffers">Numbers that training changes without a gradient (running statistics).</param>
+    /// <param name="batch">Examples in a batch, whatever the recording had.</param>
+    public DeviceGraphTrainer(IlgpuBackend backend, Tensor loss, IReadOnlyList<Tensor> inputs, IEnumerable<Tensor> parameters, IEnumerable<Tensor> buffers, int batch, DeviceTrainingOptions options)
+    {
+        (_backend, _options, Batch) = (backend, options, batch);
+        var trainable = parameters.ToArray();
+        _stored = [.. trainable, .. buffers];
+        _trainable = trainable.Sum(p => p.Length);
+        int all = _stored.Sum(t => t.Length);
+        _signature = string.Join(' ', _stored.Select(t => string.Join('x', t.Shape)));
+        var acc = backend.Accelerator;
+        lock (backend.DeviceLock)
+        {
+            _weights = acc.Allocate1D<float>(all);
+            _gradients = Zeros(_trainable);
+            _m = Zeros(_trainable);
+            _v = Zeros(_trainable);
+            _average = Zeros(all);
+            _rows = Zeros((_trainable + 1023) / 1024);
+            _blocks = Zeros(((int)_rows.Length + 63) / 64);
+            _squaredNorm = Zeros(1);
+            _graph = new DeviceGraph(backend, loss, inputs, _stored, () => _weights.View, _gradients.View, batch, backward: true, options.ReuseBuffers);
+            CopyFromNetwork();
+        }
+
+        MemoryBuffer1D<float, Stride1D.Dense> Zeros(int length)
+        {
+            var buffer = acc.Allocate1D<float>(length);
+            buffer.MemSetToZero();
+            return buffer;
+        }
+    }
+
+    public int Batch { get; }
+
+    /// <summary>What the intermediate results take on the device; known before the first step allocates it.</summary>
+    public long IntermediateBytes => _graph.PeakBytes;
+
+    /// <summary>Steps taken, those before a restart included.</summary>
+    public int StepCount => _step;
+
+    /// <summary>
+    /// One training step. Each input holds the whole batch. Reading the loss waits for the device; without it the call
+    /// returns NaN as soon as the work is queued.
+    /// </summary>
+    public float Step(IReadOnlyList<float[]> inputs, float learningRate, bool readLoss = true)
+    {
+        lock (_backend.DeviceLock)
+        {
+            Gradients(inputs);
+            _step++;
+            float correction1 = (float)(1 - Math.Pow(_options.Beta1, _step)), correction2 = (float)(1 - Math.Pow(_options.Beta2, _step));
+            _graph.Total(_gradients.View, _rows.View, _blocks.View, _squaredNorm.View, IlgpuBackend.RowSum.Squares, 1f);
+            _backend.AdamWUpdate(_weights.View.SubView(0, _trainable), _gradients.View, _m.View, _v.View, _squaredNorm.View,
+                new AdamWStep(learningRate, 1f - learningRate * _options.WeightDecay, _options.Beta1, _options.Beta2, _options.Epsilon, correction1, correction2, _options.ClipNorm));
+            if (_options.AverageDecay > 0)
+            {
+                _backend.MoveAverage(_average.View, _weights.View, _averageUpdates == 0 ? 0f : _options.AverageDecay);
+                _averageUpdates++;
+            }
+            return readLoss ? ReadLoss() : float.NaN;
+        }
+    }
+
+    private void Gradients(IReadOnlyList<float[]> inputs)
+    {
+        if (inputs.Count != _graph.Inputs.Count) throw new ArgumentException($"The network has {_graph.Inputs.Count} inputs, not {inputs.Count}.");
+        _graph.AllocateMemory();
+        for (int i = 0; i < inputs.Count; i++)
+        {
+            if (inputs[i].Length != _graph.Inputs[i].Length) throw new ArgumentException($"Input {i} has {inputs[i].Length} numbers; a batch of {Batch} has {_graph.Inputs[i].Length}.");
+            _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
+        }
+        _graph.Run();
+    }
+
+    private float ReadLoss()
+    {
+        var value = new float[1];
+        _graph.View(_graph.Loss!).CopyToCPU(value);
+        return value[0];
+    }
+
+    /// <summary>The loss and the gradients of one batch in the order of the parameters, without a training step (the running statistics do move). For tests.</summary>
+    internal (float Loss, float[][] Gradients) DebugGradients(IReadOnlyList<float[]> inputs)
+    {
+        lock (_backend.DeviceLock)
+        {
+            Gradients(inputs);
+            var all = new float[_trainable];
+            _gradients.View.CopyToCPU(all);
+            return (ReadLoss(), Split(all).ToArray());
+        }
+    }
+
+    private IEnumerable<float[]> Split(float[] all)
+    {
+        int at = 0;
+        foreach (var tensor in _stored)
+        {
+            if (at >= all.Length) yield break;
+            yield return all[at..(at += tensor.Length)];
+        }
+    }
+
+    /// <summary>Puts the numbers of the network on the device.</summary>
+    public void CopyFromNetwork() => Upload(_weights, _stored.SelectMany(t => t.Data).ToArray());
+
+    /// <summary>Puts the trained numbers in the tensors of the network, or their running average.</summary>
+    public void CopyToNetwork(bool average)
+    {
+        if (average && _averageUpdates == 0) throw new InvalidOperationException("There is no running average yet.");
+        foreach (var (tensor, values) in _stored.Zip(Split(Download(average ? _average : _weights)))) values.CopyTo(tensor.Data, 0);
+    }
+
+    /// <summary>All that is needed to continue exactly from here.</summary>
+    public NetworkTrainingState Export() => new(_signature, _step, Download(_weights), Download(_m), Download(_v), Download(_average), _averageUpdates);
+
+    public void Import(NetworkTrainingState state)
+    {
+        if (state.Signature != _signature) throw new InvalidDataException("This training state belongs to a network of other sizes.");
+        Upload(_weights, state.Weights);
+        Upload(_m, state.FirstMoments);
+        Upload(_v, state.SecondMoments);
+        Upload(_average, state.Average);
+        (_step, _averageUpdates) = (state.Step, state.AverageUpdates);
+    }
+
+    /// <summary>
+    /// The same network to use instead of to train, with the weights that are on the device now and later.
+    /// </summary>
+    /// <param name="output">Recorded in the mode in which it is used, from the same network.</param>
+    /// <param name="average">With the running average of the weights instead of the last ones.</param>
+    public DeviceGraphForward CreateForward(Tensor output, Tensor input, int batch, bool average)
+        => new(_backend, new DeviceGraph(_backend, output, [input], _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true));
+
+    private float[] Download(MemoryBuffer1D<float, Stride1D.Dense> buffer)
+    {
+        lock (_backend.DeviceLock)
+        {
+            var values = new float[buffer.Length];
+            buffer.View.CopyToCPU(values);
+            return values;
+        }
+    }
+
+    private void Upload(MemoryBuffer1D<float, Stride1D.Dense> buffer, float[] values)
+    {
+        if (values.Length != buffer.Length) throw new InvalidDataException($"Expected {buffer.Length} numbers, got {values.Length}.");
+        lock (_backend.DeviceLock) buffer.View.CopyFromCPU(values);
+    }
+
+    public void Dispose()
+    {
+        lock (_backend.DeviceLock)
+        {
+            _backend.Accelerator.Synchronize();
+            _graph.Dispose();
+            foreach (var buffer in new[] { _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm }) buffer.Dispose();
+        }
+    }
+}
+
+/// <summary>A recorded network on the device, to use: a batch in, its output out. Made by <see cref="DeviceGraphTrainer.CreateForward"/>, and it lives no longer than that trainer.</summary>
+public sealed class DeviceGraphForward : IDisposable
+{
+    private readonly IlgpuBackend _backend;
+    private readonly DeviceGraph _graph;
+
+    internal DeviceGraphForward(IlgpuBackend backend, DeviceGraph graph) => (_backend, _graph) = (backend, graph);
+
+    public float[] Run(float[] input)
+    {
+        if (input.Length != _graph.Inputs[0].Length) throw new ArgumentException($"The input has {input.Length} numbers instead of {_graph.Inputs[0].Length}.");
+        lock (_backend.DeviceLock)
+        {
+            _graph.AllocateMemory();
+            _graph.View(_graph.Inputs[0]).CopyFromCPU(input);
+            _graph.Run();
+            var output = new float[_graph.Output!.Length];
+            _graph.View(_graph.Output).CopyToCPU(output);
+            return output;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_backend.DeviceLock)
+        {
+            _backend.Accelerator.Synchronize();
+            _graph.Dispose();
+        }
+    }
+}

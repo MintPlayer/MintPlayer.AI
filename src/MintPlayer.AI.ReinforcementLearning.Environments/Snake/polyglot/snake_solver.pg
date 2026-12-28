@@ -14,6 +14,7 @@
 
 import { List } from "std.collections"
 import { Math } from "std.math"
+import "std.sequences"
 
 // ── Dueling-Q net inference (PgSnakeNet: a deliberate copy of Suika's PgDuelingNet — same architecture. 
 // f64 forward pass over flat weight arrays. Q(s,a) = A(s,a) + (V(s) − mean_a A(s,a)); ReLU trunk; linear heads.
@@ -83,9 +84,7 @@ class PgSnakeNet {
   }
 }
 
-// A search-frontier node: a cloned env, the root move that first led here, and its leaf score. A record (typed list
-// element) — NOT parallel Lists — so the transpiled TS types the beam nominally; parallel `List<i32>` frontiers make
-// the emitted `let x = []` evolve to a circular `any` (childFirst ← beamFirst ← nextFirst ← childFirst → TS7022).
+// A search-frontier node: a cloned env, the root move that first led here, and its leaf score.
 record PgSnakeBeamNode(env: PgSnakeEnv, firstMove: i32, score: f64)
 
 // ── Snake environment (port of SnakeEnv.cs) ─────────────────────────────────────────────────────────────────
@@ -263,39 +262,27 @@ class PgSnakeEnv {
     return !this.occupied[cell] || cell == tail
   }
 
-  // Flood-fill: count of free cells reachable from (r,c). Iterative relaxation over a `seen` bool-list (BFS-
-  // equivalent) rather than a growing queue — a queue whose pushed values derive from reads of the same list
-  // makes the transpiled TS an "evolving-any" array with circular element inference (TS7022). Scanning `seen`
-  // instead (values come from a fixed 0..cells range, never a list read) sidesteps that. Bounded at `cells`
-  // passes (each pass marks ≥1 new cell or stops); cells is small (≤ e.g. 144), so O(cells²) is fine.
+  // Flood-fill: count of free cells reachable from (r,c), by a breadth-first search.
   fn reachableFreeSpace(r: i32, c: i32, tail: i32): i32 {
     if !this.freeCell(r, c, tail) { return 0 }
-    var seen: List<bool> = List<bool>()
-    for i in 0..this.cells { seen.add(false) }
+    var seen: List<bool> = List.filled(this.cells, false)
     seen[r * this.size + c] = true
-    var changed = true
-    for _pass in 0..this.cells {
-      if !changed { break }
-      changed = false
-      for cell in 0..this.cells {
-        if !seen[cell] { continue }
-        let cr = cell / this.size
-        let cc = cell % this.size
-        for a in 0..ActionCount {
-          let nr = cr + drOf(a)
-          let nc = cc + dcOf(a)
-          if !this.freeCell(nr, nc, tail) { continue }
-          let n = nr * this.size + nc
-          if !seen[n] {
-            seen[n] = true
-            changed = true
-          }
-        }
+    var queue: List<i32> = [r * this.size + c]
+    var next = 0
+    while next < queue.count {
+      let cell = queue[next]
+      next += 1
+      for a in 0..ActionCount {
+        let nr = cell / this.size + drOf(a)
+        let nc = cell % this.size + dcOf(a)
+        if !this.freeCell(nr, nc, tail) { continue }
+        let n = nr * this.size + nc
+        if seen[n] { continue }
+        seen[n] = true
+        queue.add(n)
       }
     }
-    var count = 0
-    for cell in 0..this.cells { if seen[cell] { count = count + 1 } }
-    return count
+    return queue.count
   }
 
   // The 177-dim observation (port of SnakeEnv.Observation): 9×9×2 egocentric patch (channel-major) + 15 scalars.
@@ -623,31 +610,24 @@ class PgSnakeEnv {
   // ── M48.2: per-food max-coverage cycle rebuild ────────────────────────────────────────────────────────────
 
   // Shortest-path distances from `start` over cells that are neither occupied nor `used` (start itself is exempt
-  // — it is the occupied head, or the food that the caller already marked used). Same seen-scan relaxation as
-  // reachableFreeSpace (a growing queue trips the transpiled TS's any-inference). −1 = unreachable.
+  // — it is the occupied head, or the food that the caller already marked used), by a breadth-first search.
+  // −1 = unreachable.
   fn cycleBfsDist(start: i32, used: List<bool>): List<i32> {
-    var dist: List<i32> = List<i32>()
-    for i in 0..this.cells { dist.add(0 - 1) }
+    var dist: List<i32> = List.filled(this.cells, -1)
     dist[start] = 0
-    var changed = true
-    for _pass in 0..this.cells {
-      if !changed { break }
-      changed = false
-      for cell in 0..this.cells {
-        if dist[cell] < 0 { continue }
-        let cr = cell / this.size
-        let cc = cell % this.size
-        for a in 0..ActionCount {
-          let nr = cr + drOf(a)
-          let nc = cc + dcOf(a)
-          if nr < 0 || nr >= this.size || nc < 0 || nc >= this.size { continue }
-          let n = nr * this.size + nc
-          if this.occupied[n] || used[n] { continue }
-          if dist[n] < 0 || dist[n] > dist[cell] + 1 {
-            dist[n] = dist[cell] + 1
-            changed = true
-          }
-        }
+    var queue: List<i32> = [start]
+    var next = 0
+    while next < queue.count {
+      let cell = queue[next]
+      next += 1
+      for a in 0..ActionCount {
+        let nr = cell / this.size + drOf(a)
+        let nc = cell % this.size + dcOf(a)
+        if nr < 0 || nr >= this.size || nc < 0 || nc >= this.size { continue }
+        let n = nr * this.size + nc
+        if this.occupied[n] || used[n] || dist[n] >= 0 { continue }
+        dist[n] = dist[cell] + 1
+        queue.add(n)
       }
     }
     return dist
@@ -804,27 +784,11 @@ class PgSnakeEnv {
     return true
   }
 
-  // Keep the `k` highest-scoring nodes (all of them if ≤ k). Manual top-k scan — a List sort with a comparator
-  // doesn't transpile cleanly (same reason Suika's selectTopK scans instead of sorting).
+  // Keep the `k` highest-scoring nodes, best first; on a tie the earlier one (all of them, as they are, if ≤ k).
   static fn pruneBeam(nodes: List<PgSnakeBeamNode>, k: i32): List<PgSnakeBeamNode> {
     if nodes.count <= k { return nodes }
-    var kept: List<PgSnakeBeamNode> = List<PgSnakeBeamNode>()
-    var used: List<bool> = List<bool>()
-    for i in 0..nodes.count { used.add(false) }
-    for _iter in 0..k {
-      var bestIdx = -1
-      var bestVal = 0.0
-      for i in 0..nodes.count {
-        if used[i] { continue }
-        if bestIdx < 0 || nodes[i].score > bestVal {
-          bestVal = nodes[i].score
-          bestIdx = i
-        }
-      }
-      if bestIdx < 0 { break }
-      used[bestIdx] = true
-      kept.add(nodes[bestIdx])
-    }
+    let kept = nodes.sortWith((x, y) => if x.score > y.score { -1 } else { if x.score < y.score { 1 } else { 0 } })
+    kept.removeRange(k, kept.count - k)
     return kept
   }
 }

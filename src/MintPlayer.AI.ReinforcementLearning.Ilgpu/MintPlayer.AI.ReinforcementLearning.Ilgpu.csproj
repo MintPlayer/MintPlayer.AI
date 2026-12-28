@@ -22,6 +22,8 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MintPlayer.AI.ReinforcementLearning.Tests" />
+    <!-- ILGPU makes its launchers in an assembly of this name; without this the types that a kernel takes must be public. -->
+    <InternalsVisibleTo Include="ILGPURuntime" />
   </ItemGroup>
 
   <ItemGroup>
@@ -30,6 +32,8 @@
 
   <ItemGroup>
     <PackageReference Include="ILGPU" Version="1.5.3" />
+    <!-- exp and log in kernels, which CUDA has not by itself. Always the version of ILGPU. -->
+    <PackageReference Include="ILGPU.Algorithms" Version="1.5.3" />
   </ItemGroup>
 
 </Project>

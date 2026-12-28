@@ -16,12 +16,10 @@
 // GRAVITY is applied ONLY to the walking player and to a dropped block — never as a global settle pass. That is
 // load-bearing content, not an oversight: the original level 11 ships 14 blocks floating in mid-air.
 //
-// Polyglot notes (PRD §8.3): no dictionary/set/queue exists, and `PgIntMap` is already defined by
-// lunarlockout_solver.pg — both emit into the same assembly's global namespace, so the visited structure here is
-// uniquely named. Block Dude states are far too wide to pack into an integer (level 11 is 42 blocks on 551
-// cells), so the key is a HASH with exact verification by chaining, never a lossy hash alone.
+// Block Dude states are far too wide to pack into an integer (level 11 is 42 blocks on 551 cells), so the key of the
+// visited set is a HASH with exact verification by chaining, never a lossy hash alone.
 
-import { List } from "std.collections"
+import { List, HashMap } from "std.collections"
 import "std.strings"
 
 // ── Tiles ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -415,10 +413,8 @@ class PgBlockDudeBoard {
   // 32-bit FNV-1a over the mobile state. A hash ALONE is not a state identity — PgBdVisited chains and then
   // compares with sameState, so a collision costs a comparison rather than silently merging two positions.
   fn stateHash(): i32 {
-    // FNV-1a, kept in SIGNED i32 arithmetic on purpose: the usual 0x811c9dc5 offset basis does not fit i32, and
-    // spelling it as an out-of-range literal makes the transpiler widen the whole expression to 64-bit (which
-    // then lowers to TypeScript `bigint`). -2128831035 is the same bit pattern read as a signed int, and
-    // 0x01000193 fits, so every step stays a wrapping 32-bit multiply on both targets.
+    // FNV-1a in signed i32 arithmetic, which wraps alike on both targets. -2128831035 is the usual offset basis
+    // 0x811c9dc5, read as a signed int.
     var h: i32 = -2128831035
     h = (h ^ this.px) * 0x01000193
     h = (h ^ this.py) * 0x01000193
@@ -476,60 +472,32 @@ class PgBlockDudeBoard {
 }
 
 // ── Visited set: hash -> chained state ids, with exact verification ──────────────────────────────────────────
-// Open addressing on the hash, plus a per-bucket chain through `chainNext` so two different states sharing a
-// hash are compared with sameState instead of being silently merged.
+// Two different states that share a hash are chained through `chainNext` and compared with sameState, instead of
+// being silently merged.
 class PgBdVisited {
-  var slotHash: List<i32>
-  var slotFirst: List<i32>
-  var chainNext: List<i32>
-  var mask: i32
+  var newest: HashMap<i32, i32> // hash -> the state id added last
+  var chainNext: List<i32>      // state id -> the one added before it with the same hash, or -1
 
-  constructor(capacityPow2: i32) {
-    this.slotHash = List<i32>()
-    this.slotFirst = List<i32>()
+  constructor() {
+    this.newest = HashMap<i32, i32>()
     this.chainNext = List<i32>()
-    for _i in 0..capacityPow2 {
-      this.slotHash.add(-1)
-      this.slotFirst.add(-1)
-    }
-    this.mask = capacityPow2 - 1
   }
 
   // State id for a board already present, or -1.
   fn find(board: PgBlockDudeBoard, states: List<PgBlockDudeBoard>): i32 {
-    let h = board.stateHash()
-    var i = h & this.mask
-    while this.slotHash[i] != -1 {
-      if this.slotHash[i] == h {
-        var id = this.slotFirst[i]
-        while id >= 0 {
-          if states[id].sameState(board) { return id }
-          id = this.chainNext[id]
-        }
-        return -1
-      }
-      i = (i + 1) & this.mask
+    var id = this.newest.get(board.stateHash()) ?? -1
+    while id >= 0 {
+      if states[id].sameState(board) { return id }
+      id = this.chainNext[id]
     }
     return -1
   }
 
-  // Registers an already-appended state (its id indexes `states`).
+  // Registers the state that was just appended (ids count up from 0).
   fn insert(id: i32, board: PgBlockDudeBoard) {
     let h = board.stateHash()
-    var i = h & this.mask
-    while this.slotHash[i] != -1 {
-      if this.slotHash[i] == h { break }
-      i = (i + 1) & this.mask
-    }
-    while this.chainNext.count <= id { this.chainNext.add(-1) }
-    if this.slotHash[i] == -1 {
-      this.slotHash[i] = h
-      this.slotFirst[i] = id
-      this.chainNext[id] = -1
-    } else {
-      this.chainNext[id] = this.slotFirst[i]
-      this.slotFirst[i] = id
-    }
+    this.chainNext.add(this.newest.get(h) ?? -1)
+    this.newest.set(h, id)
   }
 }
 
@@ -552,9 +520,7 @@ class PgBlockDudeOracle {
     this.states = List<PgBlockDudeBoard>()
     this.truncated = false
 
-    var capacity = 1024
-    while capacity < maxStates * 2 { capacity = capacity << 1 }
-    var visited = PgBdVisited(capacity)
+    var visited = PgBdVisited()
 
     var edgeFrom: List<i32> = List<i32>()
     var edgeTo: List<i32> = List<i32>()
