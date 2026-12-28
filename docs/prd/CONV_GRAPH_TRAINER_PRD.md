@@ -1,7 +1,8 @@
 # PRD: convolution layers for a sound network, and training any network on the GPU (M76)
 
-*2026-12-28 · issues [#69](https://github.com/MintPlayer/MintPlayer.AI/issues/69) and
-[#70](https://github.com/MintPlayer/MintPlayer.AI/issues/70), delivered in **one pull request** ·
+*2026-12-28 · issues [#69](https://github.com/MintPlayer/MintPlayer.AI/issues/69),
+[#70](https://github.com/MintPlayer/MintPlayer.AI/issues/70) and
+[#73](https://github.com/MintPlayer/MintPlayer.AI/issues/73), delivered in **one pull request** ·
 branch `m76-conv-ops-graph-trainer` · investigated by a three-agent sweep*
 
 **Status: planned. Nothing here has been built or measured yet.** Numbers marked *(est.)* are calculated
@@ -107,6 +108,19 @@ Follow PyTorch: normalise with the biased variance, update the running variance 
 - **`WeightAverage`** covers `Parameters()` and `Buffers()`; the first update copies.
 - `ClipGradNorm` already matches PyTorch, epsilon included.
 
+### 4.4 The sound front end (#73)
+
+From 43,844 samples to `[8, 172, 264]`. The steps are written out in #73; the reference is `Front` and the first
+lines of `Net.forward` in the PyTorch script.
+
+- **Preparation of data, not a layer.** Nothing in it is trained, so it stays outside the autograd and the graph, and
+  runs on the CPU in parallel over the batch. It costs about 40 million multiplications per example, under 1% of the
+  network *(est.)*.
+- The filters and scales are an **argument**; the class does not know where they come from.
+- **Not the same as `net.ts` in Spark:** that one scales between the softest and the loudest value, as Basic Pitch
+  does. The new network clamps at 80 dB below the loudest. The new network's way is the one to follow.
+- The optional offset per tone goes in before the loudest value is taken.
+
 ## 5. Design, part 2: the recorded graph (#70)
 
 ### 5.1 Recording
@@ -206,6 +220,7 @@ As usual here: type-check and targeted tests along the way, the full suite once 
 | **M76.0** | The bitwise guard on `Conv2D`, **before** touching it | #69 |
 | **M76.1** | Operations of §4.1 and §4.2, finite differences, PyTorch fixtures | #69 |
 | **M76.2** | `AdamW`, `WeightAverage`, their checkpoints | #69 |
+| **M76.2b** | The sound front end (§4.4), with PyTorch fixtures: a tone, noise, silence, with and without offset | #73 |
 | **M76.3** | Operation descriptors and the recorder | #70 |
 | **M76.4** | Kernels, lifetimes and slices, `DeviceGraphTrainer` | #70 |
 | **M76.5** | Save and continue | #70 |
@@ -215,8 +230,8 @@ As usual here: type-check and targeted tests along the way, the full suite once 
 
 **Out:**
 
-- **The sound front end** (filter bank, dB, harmonic stacking) and data augmentation. The network starts at
-  `[N, 8, 172, 264]`. #69 does not ask for more, but training in C# will need it, so it deserves its own issue.
+- Making practice material: mixing, detuning, room echo, noise, reading sound files, notes into targets. The front
+  end itself (#73) is **in**, by decision of the owner on 2026-12-28.
 - Comparing results with PyTorch training, which #69 calls a separate issue.
 - Moving the chess and cube trainers to the new way, and fixing P.2 for them.
 - Several GPUs; running the network in a browser.
