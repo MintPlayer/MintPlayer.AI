@@ -1,4 +1,5 @@
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using MintPlayer.AI.ReinforcementLearning.Core.Onnx;
 
 namespace MintPlayer.AI.ReinforcementLearning.Campaigns.Notes;
 
@@ -17,6 +18,13 @@ public static class NoteNetTraining
     {
         var input = Tensor.Zeros(1, net.Shape.InputSize);
         return (Recorded(net, training: false, () => net.Forward(input)), input);
+    }
+
+    /// <summary>To write the network to an ONNX file and to read it, with the names of the PyTorch script.</summary>
+    public static OnnxNetwork Onnx(NoteNet net)
+    {
+        var (output, input) = RecordUse(net);
+        return new(output, input, [NoteNetShape.Harmonics, net.Shape.Frames, net.Shape.Bins], net.NamedParameters().Concat(net.NamedBuffers()));
     }
 
     /// <summary>Running a network in training moves its statistics, which a recording of silence must not do.</summary>

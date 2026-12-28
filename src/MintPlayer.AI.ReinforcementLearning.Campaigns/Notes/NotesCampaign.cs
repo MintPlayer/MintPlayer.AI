@@ -16,8 +16,14 @@ public sealed record NotesOptions
     public required string Clips { get; init; }
     /// <summary>The weights of Basic Pitch, for the tone filters of <see cref="SoundPicture"/>.</summary>
     public required string Filters { get; init; }
+    /// <summary>Where each save also puts the network to use, with the running average of its weights; null for nowhere.</summary>
+    public string? OnnxFile { get; init; }
+    /// <summary>An ONNX file to take the first weights from, when there is no checkpoint to continue.</summary>
+    public string? StartFrom { get; init; }
     public ulong Seed { get; init; } = 1;
     public int Batch { get; init; } = 16;
+    /// <summary>Windows at once when it listens to recordings.</summary>
+    public int ListenBatch { get; init; } = 8;
     /// <summary>Training ends here; the learning rate goes down towards it, so a run that continues must keep it.</summary>
     public int Steps { get; init; } = 25_000;
     public float LearningRate { get; init; } = 2e-3f;
@@ -34,7 +40,7 @@ public sealed record NotesOptions
 public sealed class NotesCampaign : ITrainingCampaign
 {
     private const string StateId = "notenet";
-    private const int WarmUp = 500, ListenBatch = 8;
+    private const int WarmUp = 500;
 
     private readonly NotesOptions _options;
     private readonly IlgpuBackend _backend;
@@ -60,7 +66,7 @@ public sealed class NotesCampaign : ITrainingCampaign
         var (loss, inputs) = NoteNetTraining.Record(Network);
         _trainer = new DeviceGraphTrainer(backend, loss, inputs, Network.Parameters(), Network.Buffers(), options.Batch, new(ClipNorm: 1f, AverageDecay: 0.999f));
         var (output, input) = NoteNetTraining.RecordUse(Network);
-        _forward = _trainer.CreateForward(output, input, ListenBatch, average: true);
+        _forward = _trainer.CreateForward(output, input, options.ListenBatch, average: true);
         _unseen = _clips.Unseen.Select(Together).ToArray();
         _unseenNotes = _clips.Unseen.Select(c => NoteScore.Once(c.Parts.Where(p => p.Family >= 0).SelectMany(p => p.Notes).Select(n => new Note(n.Key, n.Start, n.End, 1)).ToArray())).ToArray();
     }
@@ -72,7 +78,14 @@ public sealed class NotesCampaign : ITrainingCampaign
     public bool Resume(IModelStore store)
     {
         using var stream = store.TryOpenRead(Environment, StateId);
-        if (stream is null) return false;
+        if (stream is null)
+        {
+            if (_options.StartFrom is null) return false;
+            using var file = File.OpenRead(_options.StartFrom);
+            NoteNetTraining.Onnx(Network).Read(file);
+            _trainer.CopyFromNetwork();
+            return false;
+        }
         using var reader = new BinaryReader(stream);
         _trainer.Import(NetworkTrainingState.Read(reader));
         return true;
@@ -87,7 +100,7 @@ public sealed class NotesCampaign : ITrainingCampaign
             _waiting.Start();
             var batch = _batches.Next();
             _waiting.Stop();
-            float loss = _trainer.Step([batch.Pictures, batch.Targets, batch.Weights], RateAt(_trainer.StepCount));
+            float loss = _trainer.Step([batch.Pictures, batch.Targets, batch.Weights], RateAt(_options, _trainer.StepCount));
             _training.Stop();
             if (!float.IsFinite(loss)) throw new InvalidOperationException($"The loss is {loss} at step {_trainer.StepCount}. The last checkpoint is still good.");
             _loss += loss;
@@ -97,8 +110,8 @@ public sealed class NotesCampaign : ITrainingCampaign
     }
 
     /// <summary>Up in the first steps, and then down along a cosine.</summary>
-    internal float RateAt(int step)
-        => (float)(_options.LearningRate * Math.Min(1.0, (step + 1.0) / WarmUp) * (0.5 + 0.5 * Math.Cos(Math.PI * Math.Min(1.0, (double)step / _options.Steps))) + 1e-5);
+    internal static float RateAt(NotesOptions options, int step)
+        => (float)(options.LearningRate * Math.Min(1.0, (step + 1.0) / WarmUp) * (0.5 + 0.5 * Math.Cos(Math.PI * Math.Min(1.0, (double)step / options.Steps))) + 1e-5);
 
     public CampaignEval Evaluate()
     {
@@ -111,7 +124,7 @@ public sealed class NotesCampaign : ITrainingCampaign
         var text = string.Create(CultureInfo.InvariantCulture, $"step {_trainer.StepCount}, loss {loss:F4}, {ms:F0} ms per step ({waiting:F0}% waiting for examples)");
         if (_trainer.StepCount > 0)
         {
-            var listener = new NoteListener(_picture, _forward.Run, ListenBatch);
+            var listener = new NoteListener(_picture, _forward.Run, _options.ListenBatch);
             var unseen = listener.Listen(_unseen);
             var settings = NoteListener.Choose(unseen, _unseenNotes);
             Add("unseen", unseen, _unseenNotes);
@@ -132,12 +145,21 @@ public sealed class NotesCampaign : ITrainingCampaign
         return new(metrics, text);
     }
 
+    /// <summary>The checkpoint is to go on training, the ONNX file to use the network elsewhere. Both know their step.</summary>
     public void Checkpoint(IModelStore store)
-        => store.Save(Environment, StateId, stream =>
+    {
+        store.Save(Environment, StateId, stream =>
         {
             using var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true);
             _trainer.Export().Write(writer);
         });
+        if (_options.OnnxFile is null || _trainer.StepCount == 0) return;
+        _trainer.CopyToNetwork(average: true);
+        string unfinished = _options.OnnxFile + ".tmp";
+        using (var stream = File.Create(unfinished))
+            NoteNetTraining.Onnx(Network).Write(stream, "notes", new Dictionary<string, string> { ["step"] = _trainer.StepCount.ToString(CultureInfo.InvariantCulture) });
+        File.Move(unfinished, _options.OnnxFile, overwrite: true);
+    }
 
     /// <summary>All instruments of a clip, as loud as fits.</summary>
     private static float[] Together(Clip clip)
@@ -158,6 +180,7 @@ public sealed class NotesCampaign : ITrainingCampaign
     {
         if (_disposed) return;
         _disposed = true;
+        _batches?.Dispose();
         _forward.Dispose();
         _trainer.Dispose();
         _backend.Dispose();

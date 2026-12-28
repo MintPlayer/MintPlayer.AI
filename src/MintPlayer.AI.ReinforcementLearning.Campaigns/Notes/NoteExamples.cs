@@ -222,7 +222,7 @@ public sealed class NoteExamples(IReadOnlyList<Clip> clips, SoundPicture picture
 }
 
 /// <summary>Makes the batches of the coming steps while the device works on this one, in a fixed number of buffers.</summary>
-public sealed class NoteBatchQueue
+public sealed class NoteBatchQueue : IDisposable
 {
     private readonly NoteExamples _examples;
     private readonly ulong _seed;
@@ -231,6 +231,7 @@ public sealed class NoteBatchQueue
     private long _next;
     private Task _last = Task.CompletedTask;
     private NoteBatch? _lent;
+    private volatile bool _stopped;
 
     public NoteBatchQueue(NoteExamples examples, int batch, ulong seed, long firstStep, int threads, int ahead = 3)
     {
@@ -246,7 +247,7 @@ public sealed class NoteBatchQueue
         var task = _last.ContinueWith(before =>
         {
             before.GetAwaiter().GetResult();
-            _examples.Fill(buffers, _seed, step, _threads);
+            if (!_stopped) _examples.Fill(buffers, _seed, step, _threads);
             return buffers;
         }, TaskScheduler.Default);
         _last = task;
@@ -258,5 +259,12 @@ public sealed class NoteBatchQueue
     {
         if (_lent is not null) Prepare(_lent);
         return _lent = _ready.Dequeue().GetAwaiter().GetResult();
+    }
+
+    /// <summary>Stops after the batch that is being made now, and waits for that. What went wrong with it does not matter any more.</summary>
+    public void Dispose()
+    {
+        _stopped = true;
+        Task.WhenAny(_last).Wait();
     }
 }

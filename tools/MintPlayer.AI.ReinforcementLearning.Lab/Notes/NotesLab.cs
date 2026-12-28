@@ -6,7 +6,8 @@ using MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// <summary>
 /// `--game notes` entry point: teaches the note network of Mintbeats (PLAN M76) on the graphics card.
 /// <c>--clips</c> is the description of the practice clips (see <see cref="NoteClips"/>), <c>--filters</c> the weights
-/// of Basic Pitch. Stop it when you like: the same command continues at the last checkpoint.
+/// of Basic Pitch. Stop it when you like: the same command continues at the last checkpoint. Each save also writes
+/// <c>notenet.onnx</c>, for Python and the browser; <c>--from</c> starts from such a file.
 /// </summary>
 internal static class NotesLab
 {
@@ -33,6 +34,8 @@ internal static class NotesLab
         {
             Clips = a.Str("--clips", Path.Combine(dataDir, "clips.json")),
             Filters = a.Str("--filters", Path.Combine(dataDir, "basic-pitch.bin")),
+            OnnxFile = Path.Combine(dataDir, "notenet.onnx"),
+            StartFrom = a.Str("--from", "") is { Length: > 0 } file ? file : null,
             Seed = a.ULong("--seed", 1),
             Batch = a.Int("--batch", 16),
             Steps = a.Int("--steps", 25_000),

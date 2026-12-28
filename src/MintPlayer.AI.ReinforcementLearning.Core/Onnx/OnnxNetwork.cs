@@ -1,0 +1,227 @@
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
+using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+
+namespace MintPlayer.AI.ReinforcementLearning.Core.Onnx;
+
+/// <summary>
+/// A network as an ONNX file, to exchange it with Python and with the browser (PLAN M76.6). It is made from a recording:
+/// run the network once <b>as it is used</b>, not in training, and give the output. <see cref="Write"/> then writes that
+/// graph with the weights of the moment, for batches of any size; <see cref="Read"/> takes the weights out of a file and
+/// puts them in the network.
+/// <para>
+/// A checkpoint is something else: only that has what is needed to go on training.
+/// </para>
+/// </summary>
+public sealed class OnnxNetwork
+{
+    private const int IrVersion = 8, Opset = 17, FloatType = 1;
+
+    private readonly Tensor _output, _input;
+    private readonly int[] _inputShape;
+    private readonly List<Tensor> _order = [];
+    /// <summary>What the file has under a name: the tensor, its sizes there, and whether its two sizes change places.</summary>
+    private readonly Dictionary<Tensor, (string Name, int[] Dims, bool Turned)> _stored = [];
+
+    /// <param name="output">The recorded output; the graph behind it consists of operations with a <see cref="TensorOp"/>.</param>
+    /// <param name="inputShape">[channels, height, width] of one example.</param>
+    /// <param name="stored">Every weight and statistic with its name in the file.</param>
+    public OnnxNetwork(Tensor output, Tensor input, int[] inputShape, IEnumerable<(string Name, Tensor Tensor)> stored)
+    {
+        if (inputShape is not [> 0, > 0, > 0] || inputShape[0] * inputShape[1] * inputShape[2] != input.Cols) throw new ArgumentException("The sizes of the input must be [channels, height, width] of one example.");
+        (_output, _input, _inputShape) = (output, input, inputShape);
+        var names = stored.ToDictionary(s => s.Tensor, s => s.Name);
+        var seen = new HashSet<Tensor> { input };
+        Visit(output);
+
+        void Visit(Tensor tensor)
+        {
+            if (!seen.Add(tensor)) return;
+            switch (tensor.Op)
+            {
+                case ConvOp { Depthwise: true, Shape: var s }:
+                    Keep(tensor.Parents[1], [s.InC, 1, s.KH, s.KW]);
+                    Keep(tensor.Parents[2], [s.OutC]);
+                    break;
+                case ConvOp { Shape: var s }: // [inputs, outputs] here, outputs first there
+                    Keep(tensor.Parents[1], [s.OutC, s.InC, s.KH, s.KW], turned: true);
+                    Keep(tensor.Parents[2], [s.OutC]);
+                    break;
+                case BatchNormOp { Training: true }:
+                    throw new ArgumentException("This recording is of a network in training. Record it as it is used.");
+                case BatchNormOp norm:
+                    foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2], norm.RunningMean, norm.RunningVariance }) Keep(t, [norm.Channels]);
+                    break;
+                case ChannelOffsetOp offset:
+                    Keep(tensor.Parents[1], [1, offset.Channels, 1, offset.Width]);
+                    break;
+                case AddOp or ReluOp:
+                    break;
+                default:
+                    throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
+            }
+            foreach (var parent in tensor.Parents.Where(p => !_stored.ContainsKey(p))) Visit(parent);
+            _order.Add(tensor);
+        }
+
+        void Keep(Tensor tensor, int[] dims, bool turned = false)
+        {
+            if (!names.TryGetValue(tensor, out var name)) throw new ArgumentException($"A tensor of [{string.Join(", ", dims)}] that the network uses has no name.");
+            _stored[tensor] = (name, dims, turned);
+        }
+    }
+
+    /// <param name="metadata">Texts that travel with the network, such as the number of steps.</param>
+    public void Write(Stream stream, string name, IReadOnlyDictionary<string, string>? metadata = null)
+    {
+        var graph = new ProtoMessage();
+        var values = new Dictionary<Tensor, string> { [_input] = "input" };
+        foreach (var (tensor, kept) in _stored) values[tensor] = kept.Name;
+        var shapes = new Dictionary<Tensor, int[]> { [_input] = _inputShape };
+        foreach (var tensor in _order)
+        {
+            values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
+            int[] from = shapes[tensor.Parents[0]];
+            shapes[tensor] = tensor.Op is ConvOp { Shape: var s } ? s.IsPointwise ? [s.OutC, from[1], from[2]] : [s.OutC, s.OutH, s.OutW] : from;
+            graph.Message(1, Node(tensor, values));
+        }
+        graph.Text(2, name);
+        foreach (var (tensor, (id, dims, turned)) in _stored) graph.Message(5, Initializer(id, dims, turned ? Turn(tensor.Data, tensor.Rows) : tensor.Data));
+        graph.Message(11, Value("input", _inputShape)).Message(12, Value("output", shapes[_output]));
+
+        var model = new ProtoMessage().Int(1, IrVersion).Text(2, "MintPlayer.AI").Message(7, graph).Message(8, new ProtoMessage().Text(1, "").Int(2, Opset));
+        foreach (var (key, value) in metadata ?? new Dictionary<string, string>()) model.Message(14, new ProtoMessage().Text(1, key).Text(2, value));
+        model.CopyTo(stream);
+    }
+
+    private static ProtoMessage Node(Tensor tensor, Dictionary<Tensor, string> values)
+    {
+        IEnumerable<Tensor> inputs = tensor.Parents;
+        string kind;
+        var attributes = new List<ProtoMessage>();
+        switch (tensor.Op)
+        {
+            case ConvOp { Shape: var s, Depthwise: var depthwise }:
+                kind = "Conv";
+                Integers("dilations", s.DilationH, s.DilationW);
+                attributes.Add(Attribute("group", 2).Int(3, depthwise ? s.InC : 1));
+                Integers("kernel_shape", s.KH, s.KW);
+                Integers("pads", s.PadH, s.PadW, s.PadH, s.PadW);
+                Integers("strides", s.StrideH, s.StrideW);
+                break;
+            case BatchNormOp norm:
+                kind = "BatchNormalization";
+                inputs = inputs.Append(norm.RunningMean).Append(norm.RunningVariance);
+                attributes.Add(Attribute("epsilon", 1).Float(2, norm.Epsilon));
+                attributes.Add(Attribute("momentum", 1).Float(2, 1f - norm.Momentum)); // what stays, instead of what comes in
+                break;
+            case ReluOp:
+                kind = "Relu";
+                break;
+            default:
+                kind = "Add";
+                break;
+        }
+        var node = new ProtoMessage();
+        foreach (var input in inputs) node.Text(1, values[input]);
+        node.Text(2, values[tensor]).Text(3, values[tensor]).Text(4, kind);
+        foreach (var attribute in attributes) node.Message(5, attribute);
+        return node;
+
+        static ProtoMessage Attribute(string name, int type) => new ProtoMessage().Text(1, name).Int(20, type);
+        void Integers(string name, params int[] numbers)
+        {
+            var attribute = Attribute(name, 7);
+            foreach (int number in numbers) attribute.Int(8, number);
+            attributes.Add(attribute);
+        }
+    }
+
+    private static ProtoMessage Initializer(string name, int[] dims, float[] data)
+    {
+        var tensor = new ProtoMessage();
+        foreach (int dim in dims) tensor.Int(1, dim);
+        return tensor.Int(2, FloatType).Text(8, name).Bytes(9, MemoryMarshal.AsBytes(data.AsSpan()));
+    }
+
+    /// <summary>What goes in or comes out: any number of examples of this size.</summary>
+    private static ProtoMessage Value(string name, int[] dims)
+    {
+        var shape = new ProtoMessage().Message(1, new ProtoMessage().Text(2, "batch"));
+        foreach (int dim in dims) shape.Message(1, new ProtoMessage().Int(1, dim));
+        return new ProtoMessage().Text(1, name).Message(2, new ProtoMessage().Message(1, new ProtoMessage().Int(1, FloatType).Message(2, shape)));
+    }
+
+    private static float[] Turn(float[] data, int rows)
+    {
+        int columns = data.Length / rows;
+        var turned = new float[data.Length];
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < columns; c++) turned[c * rows + r] = data[r * columns + c];
+        return turned;
+    }
+
+    /// <summary>
+    /// Puts the weights of a file in this network, whoever wrote it, as long as the names and the sizes are the same.
+    /// Nothing is changed when something is missing. From PyTorch, export with <c>training=TrainingMode.PRESERVE</c> and
+    /// <c>do_constant_folding=False</c>: otherwise it puts normalizations and convolutions together, and what comes out
+    /// cannot be trained.
+    /// </summary>
+    /// <returns>The texts that travelled with it.</returns>
+    public IReadOnlyDictionary<string, string> Read(Stream stream)
+    {
+        using var copy = new MemoryStream();
+        stream.CopyTo(copy);
+        var metadata = new Dictionary<string, string>();
+        var found = new Dictionary<string, (int[] Dims, float[] Data)>();
+        var same = new Dictionary<string, string>(); // numbers that are equal are kept once, with a second name
+        foreach (var field in ProtoField.Read(copy.ToArray()))
+            if (field.Number == 14)
+            {
+                var entry = ProtoField.Read(field.Bytes).ToArray();
+                metadata[entry.First(e => e.Number == 1).Text] = entry.FirstOrDefault(e => e.Number == 2).Text;
+            }
+            else if (field is { Number: 7, Wire: 2 })
+                foreach (var part in ProtoField.Read(field.Bytes))
+                    if (part.Number == 5) ReadInitializer(part.Bytes, found);
+                    else if (part.Number == 1)
+                    {
+                        var node = ProtoField.Read(part.Bytes).ToArray();
+                        if (node.Any(n => n.Number == 4 && n.Text == "Identity")) same[node.First(n => n.Number == 2).Text] = node.First(n => n.Number == 1).Text;
+                    }
+
+        var ready = new List<(Tensor Tensor, float[] Data)>();
+        foreach (var (tensor, (name, dims, turned)) in _stored)
+        {
+            string source = name;
+            for (int i = 0; i <= same.Count && !found.ContainsKey(source) && same.TryGetValue(source, out var other); i++) source = other;
+            if (!found.TryGetValue(source, out var value))
+                throw new InvalidDataException($"The ONNX file has no '{name}'. It is another network, or it was exported for use only, with layers put together.");
+            if (!value.Dims.SequenceEqual(dims)) throw new InvalidDataException($"'{name}' is [{string.Join(", ", value.Dims)}] in the ONNX file; this network has [{string.Join(", ", dims)}].");
+            ready.Add((tensor, turned ? Turn(value.Data, dims[0]) : value.Data));
+        }
+        foreach (var (tensor, data) in ready) data.CopyTo(tensor.Data, 0);
+        return metadata;
+    }
+
+    private static void ReadInitializer(ReadOnlyMemory<byte> message, Dictionary<string, (int[], float[])> found)
+    {
+        var dims = new List<int>();
+        string name = "";
+        ulong type = 0;
+        ReadOnlyMemory<byte> data = default;
+        foreach (var field in ProtoField.Read(message))
+            switch (field.Number)
+            {
+                case 1: dims.AddRange(field.Integers().Select(d => checked((int)d))); break;
+                case 2: type = field.Value; break;
+                case 8: name = field.Text; break;
+                case 4 or 9: data = field.Bytes; break; // packed or raw, the bytes are the same
+            }
+        if (type != FloatType) return; // sizes and the like
+        var values = new float[data.Length / 4];
+        for (int i = 0; i < values.Length; i++) values[i] = BinaryPrimitives.ReadSingleLittleEndian(data.Span[(i * 4)..]);
+        if (values.Length != dims.Aggregate(1L, (a, b) => a * b)) throw new InvalidDataException($"'{name}' in the ONNX file does not have as many numbers as its sizes say.");
+        found[name] = ([.. dims], values);
+    }
+}
