@@ -290,3 +290,27 @@ scores 86.1 (50 ms) and 87.0 (100 ms) on the unseen clips and 62.1 and 64.0 on t
 what the Python and TypeScript scripts gave. On examples that C# mixed, its loss is 0.243, against 0.25 to 0.26 there.
 So the front end, the network, the mixing, the notes and the score agree from start to end. One trap on the way:
 matrix convolutions have their weights as `[inputs, outputs]` here and the other way round in PyTorch and ONNX.
+
+## 11. Results of the training
+
+A new network, trained from nothing with the C# campaign on the same card, 2026-12-28: 25,000 steps of 16 examples,
+0.81 to 0.88 s per step. The table gives the F score within 50 ms / within 100 ms. "Basic Pitch" is
+the network the app uses now. The PyTorch network had 13,775 steps, so that column says that the C# trainer reaches the
+same level, not that it learns better.
+
+| Test set | Basic Pitch | PyTorch, 13,775 steps | **C#, 25,000 steps** |
+|---|---|---|---|
+| Practice clips kept apart | 52.4 / 59.9 | 86.1 / 87.0 | **86.5 / 87.5** |
+| Twelve songs | 47.5 / 53.4 | 62.1 / 64.0 | **63.7 / 65.2** |
+| Guitar, melody | **84.4 / 86.4** | 75.9 / 78.6 | 76.6 / 79.5 |
+| Guitar, chords | 74.0 / 75.1 | **78.3 / 80.5** | 77.4 / 79.8 |
+| Singing | 62.8 / 71.0 | 71.1 / 79.7 | **71.4 / 79.8** |
+| Control: recordings scored against the wrong notes | | | 4.5 / 8.0 |
+
+- **It finds notes in recordings it never trained on**, and the control shows that the score does not come by chance.
+- **It is worse than Basic Pitch on guitar melodies.** What it reports there is right (92% within 50 ms), but it finds
+  only 66% of the notes. At step 6,860 this set scored 81.0 / 83.7, so longer training made it worse here.
+- **The scores stopped rising around step 20,000.** More steps of the same kind will not help much.
+- The twelve songs and the kept-apart clips were scored during the training as well. No step was picked by those
+  scores: this is the network after the last step.
+- The network is saved as `.ckpt` and as ONNX. ONNX's own checker accepts the file.
