@@ -12,6 +12,12 @@ public sealed partial class Tensor
     private Tensor[]? _parents;
     private Action? _backwardFn;
 
+    /// <summary>What made this tensor, when it was recorded by an operation that describes itself (see <see cref="TensorOp"/>).</summary>
+    public TensorOp? Op { get; private set; }
+
+    /// <summary>What this tensor was made from; empty for a leaf and for anything made without recording.</summary>
+    public IReadOnlyList<Tensor> Parents => _parents ?? [];
+
     public Tensor(float[] data, params int[] shape)
     {
         int expected = 1;
@@ -122,12 +128,13 @@ public sealed partial class Tensor
     /// gradients are enabled and some parent needs them (so no-grad regions and
     /// constant subgraphs cost nothing).
     /// </summary>
-    internal static Tensor MakeResult(float[] data, int[] shape, Tensor[] parents, Func<Tensor, Action> makeBackward)
+    internal static Tensor MakeResult(float[] data, int[] shape, Tensor[] parents, Func<Tensor, Action> makeBackward, TensorOp? op = null)
     {
         var result = new Tensor(data, shape);
         if (GradMode.Enabled && Array.Exists(parents, p => p.NeedsGrad))
         {
             result._parents = parents;
+            result.Op = op;
             result._backwardFn = makeBackward(result);
         }
         return result;

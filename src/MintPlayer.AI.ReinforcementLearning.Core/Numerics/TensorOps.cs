@@ -5,6 +5,9 @@ namespace MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 // Grad (a tensor used twice receives both contributions).
 public sealed partial class Tensor
 {
+    private static readonly AddOp AddDescription = new();
+    private static readonly ReluOp ReluDescription = new();
+
     /// <summary>[m,k] · [k,n] → [m,n]</summary>
     public Tensor MatMul(Tensor other)
     {
@@ -42,7 +45,7 @@ public sealed partial class Tensor
         {
             AccumulateGrad(this, result.Grad!);
             AccumulateGrad(other, result.Grad!);
-        });
+        }, AddDescription);
     }
 
     /// <summary>[B,N] + [N] (bias broadcast over rows).</summary>
@@ -137,7 +140,7 @@ public sealed partial class Tensor
         {
             EnsureGrad();
             Backend.Current.MapBackward(op, Data, result.Data, result.Grad!, Grad!);
-        });
+        }, op == UnaryOp.Relu ? ReluDescription : null);
     }
 
     /// <summary>Elementwise clamp; gradient flows only where the input was strictly inside the range.</summary>

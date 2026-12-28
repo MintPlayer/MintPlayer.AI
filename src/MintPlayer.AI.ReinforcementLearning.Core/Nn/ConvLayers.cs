@@ -1,0 +1,77 @@
+using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using MintPlayer.AI.ReinforcementLearning.Core.Random;
+
+namespace MintPlayer.AI.ReinforcementLearning.Core.Nn;
+
+/// <summary>
+/// A module with numbers that training changes but no gradient does, such as the running statistics of
+/// <see cref="BatchNorm2D"/>. They are apart from <see cref="IModule.Parameters"/> on purpose: that list decides what
+/// an optimizer moves and how checkpoints are laid out. Whoever saves, copies or averages such a network needs both.
+/// </summary>
+public interface IHasBuffers
+{
+    IEnumerable<Tensor> Buffers();
+}
+
+/// <summary>
+/// The convolution layers of a network that is trained with labels. Weights and biases start as in PyTorch: uniform
+/// within ±1/√(inputs of one output).
+/// </summary>
+public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor bias) : IModule
+{
+    public Conv2DShape Shape { get; } = shape;
+    public Tensor Weight { get; } = weight;
+    public Tensor Bias { get; } = bias;
+
+    public abstract Tensor Forward(Tensor input);
+
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+
+    protected static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
+    {
+        var tensor = Tensor.Zeros(shape);
+        double bound = 1 / Math.Sqrt(inputs);
+        for (int i = 0; i < tensor.Length; i++) tensor.Data[i] = (float)((rng.NextDouble() * 2 - 1) * bound);
+        return new Tensor(tensor.Data, shape) { RequiresGrad = true };
+    }
+}
+
+/// <summary>Every output channel sees every input channel. Weight [inC·kH·kW, outC].</summary>
+public sealed class Conv2DLayer(Conv2DShape shape, Xoshiro256StarStar rng)
+    : ConvLayer(shape, Uniform(rng, shape.InC * shape.KH * shape.KW, shape.InC * shape.KH * shape.KW, shape.OutC),
+        Uniform(rng, shape.InC * shape.KH * shape.KW, shape.OutC))
+{
+    public override Tensor Forward(Tensor input) => input.Conv2D(Weight, Bias, Shape);
+}
+
+/// <summary>One filter per channel. Weight [C, kH·kW].</summary>
+public sealed class DepthwiseConv2DLayer(Conv2DShape shape, Xoshiro256StarStar rng)
+    : ConvLayer(shape, Uniform(rng, shape.KH * shape.KW, shape.InC, shape.KH * shape.KW), Uniform(rng, shape.KH * shape.KW, shape.InC))
+{
+    public override Tensor Forward(Tensor input) => input.DepthwiseConv2D(Weight, Bias, Shape);
+}
+
+/// <summary>Mixes the channels of each pixel. Weight [inC, outC].</summary>
+public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshiro256StarStar rng)
+    : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), Uniform(rng, inC, outC))
+{
+    public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, Bias, Shape.InC, Shape.OutC);
+}
+
+/// <summary>
+/// Batch normalization per channel (PyTorch's <c>BatchNorm2d</c>, with its defaults). Set <see cref="Training"/> to
+/// false to use the network: then it normalizes with the statistics that it gathered, and an image is no longer
+/// judged by the others in its batch.
+/// </summary>
+public sealed class BatchNorm2D(int channels, float momentum = 0.1f, float eps = 1e-5f) : IModule, IHasBuffers
+{
+    public bool Training { get; set; } = true;
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
+    public Tensor Beta { get; } = new(new float[channels], channels) { RequiresGrad = true };
+    public Tensor RunningMean { get; } = Tensor.Zeros(channels);
+    public Tensor RunningVariance { get; } = Tensor.Full(1f, channels);
+
+    public Tensor Forward(Tensor input) => input.BatchNorm2D(Gamma, Beta, RunningMean, RunningVariance, Training, momentum, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma, Beta];
+    public IEnumerable<Tensor> Buffers() => [RunningMean, RunningVariance];
+}
