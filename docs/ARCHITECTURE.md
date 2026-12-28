@@ -7,6 +7,7 @@ from-scratch C# reinforcement-learning library. It complements the other docs ra
 - **[prd/PLAN.md](prd/PLAN.md)** — the milestone roadmap (what was built when, and why).
 - **[OPTIMIZATIONS.md](OPTIMIZATIONS.md)** — the performance/capability ledger (CPU & GPU compute, residency, training efficiency — done and not-pursued, with rationale).
 - **[ADDING_A_GAME.md](ADDING_A_GAME.md)** — the end-to-end checklist for adding one new game (env → service → controller → DI → frontend).
+- **[PYTORCH_COMPARISON.md](PYTORCH_COMPARISON.md)** — what PyTorch does better, what this library is for, and when to use which.
 - Feature/game PRDs under **[prd/](prd/)** (Suika, NoisyNets, …) — the *why* and history behind specific subsystems.
 
 This file is the **code map**: the subsystems, the checkpoint/file formats, the wire protocol, and "where to change things" for common tasks.

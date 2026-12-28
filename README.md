@@ -27,6 +27,7 @@ See also:
 - [docs/prd/PLAN.md](docs/prd/PLAN.md) — the milestone roadmap
 - [docs/OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md) — the performance/capability optimization ledger (CPU & GPU compute, residency, training efficiency — done and planned)
 - [docs/ADDING_A_GAME.md](docs/ADDING_A_GAME.md) — the end-to-end "add a new game" checklist
+- [docs/PYTORCH_COMPARISON.md](docs/PYTORCH_COMPARISON.md) — what PyTorch does better, what this library is for, and when to use which
 
 ## Layout
 
