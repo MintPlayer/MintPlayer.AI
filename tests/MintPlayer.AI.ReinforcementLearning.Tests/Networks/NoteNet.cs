@@ -2,7 +2,7 @@ using MintPlayer.AI.ReinforcementLearning.Core.Nn;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 using MintPlayer.AI.ReinforcementLearning.Core.Random;
 
-namespace MintPlayer.AI.ReinforcementLearning.Campaigns.Notes;
+namespace MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>The sizes of a <see cref="NoteNet"/>. The defaults are the network of the first trial (PRD M76, section 2).</summary>
 /// <param name="Frames">Moments in one window of sound.</param>
@@ -23,8 +23,9 @@ public sealed record NoteNetShape(int Channels = 80, int First = 24, int Depth =
 }
 
 /// <summary>
-/// Hears notes: [N, 8·frames·bins] → logits [N, 14·frames·keys]. The network of Mintbeats, layer by layer as in its
-/// PyTorch script, with the same names, so that weights go both ways.
+/// Hears notes: [N, 8·frames·bins] → logits [N, 14·frames·keys]. The network that the convolutions, the device trainer and
+/// ONNX are tested with, layer by layer as in its PyTorch script, with the same names, so that weights go both ways. It
+/// began as the network of Mintbeats, which has its own copy, and training, in MintPlayer.Spark (libs/music/note-hearing).
 /// </summary>
 public sealed class NoteNet : IModule, IHasBuffers
 {

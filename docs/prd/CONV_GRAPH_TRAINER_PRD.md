@@ -229,7 +229,7 @@ As usual here: type-check and targeted tests along the way, the full suite once 
 | **M76.7** | Windows, notes and scoring in Polyglot, next to the front end (D5) | #73 |
 | **M76.8** | Reading and mixing clips, the Mintbeats campaign in the Lab tool (D1, D2) | #70 |
 | **M76.9** | The full network on the 3060: step time, memory, and the loss of a short run beside PyTorch; docs (`ARCHITECTURE.md`, `OPTIMIZATIONS.md`, `PLAN.md`, `PRD.md` §3) | all |
-| **M76.10** | With the owner: the Polyglot code to Spark, published; this pull request switches to the package (D6) | #73 |
+| **M76.10** | The note hearing library, its training, its tools and its tests moved to MintPlayer.Spark, `libs/music/note-hearing` (D6). Only the network stays here, as the example of the library's tests | #73 |
 
 ## 9. Scope
 
@@ -251,7 +251,7 @@ These go before anything above that says otherwise.
 | **D3. Exchange** | **ONNX**, read and written from C#, between Python, C# and the browser. This changes the non-goal "ONNX export" of `PRD.md` §3 |
 | **D4. Checkpoints** | `.ckpt` stays, for stopping and continuing and for the games. Mintbeats writes both at the same save, each with the step count |
 | **D5. Score** | The full score in C#. The code is written **once, in Polyglot**: front end, windows, notes, scoring |
-| **D6. Where that code lives** | First here, in a project without ties to the rest, checked against Python and against today's `notes.ts` and `score.ts`. Once correct, it moves to Spark as a published package, and this pull request switches to the package before it is merged |
+| **D6. Where that code lives** | First here, in a project without ties to the rest, checked against Python and against today's `notes.ts` and `score.ts`. Once correct, it moves to Spark as a published package, and this pull request switches to the package before it is merged. **Changed by the owner on 2026-12-28:** the training and its tests move along, so nothing here needs that package and nothing waits for it. Spark uses the packages of this repository instead |
 | **D7. Loss on the card** | With **ILGPU.Algorithms**, pinned to the version of ILGPU. The chess and cube parity tests must pass with it switched on. The fallback is the loss on the host |
 | **D8. When to stop** | A predicted or measured step above **5 s** (about 14 hours for 10,400 steps) |
 | **D9. Half precision** | Only if memory runs short |

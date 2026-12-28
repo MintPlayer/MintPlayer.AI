@@ -47,14 +47,6 @@ jobs:
     - name: Build
       run: dotnet build --configuration Release --no-restore -p:EnableSpaBuilder=false
 
-    # Before the .NET tests: one of them runs the TypeScript of the note hearing library.
-    - name: Setup Node
-      uses: actions/setup-node@v5
-      with:
-        node-version: 22
-        cache: npm
-        cache-dependency-path: src/RLDemo.Web/ClientApp/package-lock.json
-
     - name: Test
       # --no-build (already here since #43's timing pass) is what keeps coverage honest AND fast:
       # without it dotnet test silently rebuilds and measures that second build instead of the
@@ -102,6 +94,14 @@ jobs:
     # M65: master must measure the SAME thing a PR does, or the badge and the PR number disagree for
     # reasons that have nothing to do with the code. That is worth ~a minute on the release path.
     # Scope and rationale: see the matching block in pull-request.yml.
+    - name: Setup Node
+      if: always()
+      uses: actions/setup-node@v5
+      with:
+        node-version: 22
+        cache: npm
+        cache-dependency-path: src/RLDemo.Web/ClientApp/package-lock.json
+
     - name: Test Angular app
       if: always()
       working-directory: src/RLDemo.Web/ClientApp

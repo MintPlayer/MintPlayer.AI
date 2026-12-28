@@ -1,8 +1,8 @@
-using MintPlayer.AI.ReinforcementLearning.Campaigns.Notes;
 using MintPlayer.AI.ReinforcementLearning.Core.Checkpoints;
 using MintPlayer.AI.ReinforcementLearning.Core.Nn;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 using MintPlayer.AI.ReinforcementLearning.Ilgpu;
+using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 namespace MintPlayer.AI.ReinforcementLearning.Tests;
 

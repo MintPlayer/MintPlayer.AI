@@ -50,7 +50,6 @@ MintPlayer.AI.ReinforcementLearning.sln
 │   ├── …Hosting/          AIHost.CreateBuilder + DI (IModelStore, TimeProvider, CampaignRunner). [SDK]
 │   ├── …Ilgpu/            Optional GPU backend (ILGPU → CUDA/OpenCL/CPU). Plugs under autograd. [SDK]
 │   ├── …Ilgpu.Hosting/    DI glue: services.AddGpuBackend() (AdaptiveBackend CPU+GPU routing).   [SDK]
-│   ├── MintPlayer.NoteHearing/  From sound to notes and score, in Polyglot; moves to Spark (§9).
 │   ├── RLDemo.Console/    CLI demo — watch agents learn & play; --save/--load checkpoints.      [app]
 │   └── RLDemo.Web/        ASP.NET Core host + embedded Angular SPA playground (Watch AI/Play).  [app]
 ├── tests/…Tests/          xUnit: solve-threshold gates, determinism, web API contract tests.
@@ -66,7 +65,7 @@ MintPlayer.AI.ReinforcementLearning.sln
 
 **Versioning.** `src/Directory.Build.props` holds a single `<RLNetVersion>` (e.g. `0.3.0`); the five SDK
 libraries set `<Version>$(RLNetVersion)</Version>` so the whole SDK releases in lockstep. Bump it once per
-release. Reference graph: `Environments`→`Core`; `Campaigns`→`Core`+`Environments`+`Ilgpu`+`NoteHearing`; `Hosting`→`Core`;
+release. Reference graph: `Environments`→`Core`; `Campaigns`→`Core`+`Environments`+`Ilgpu`; `Hosting`→`Core`;
 `Ilgpu`→`Core`; `Ilgpu.Hosting`→`Ilgpu`; the apps/tools reference what they need and stay unversioned.
 (`Campaigns` is not packed yet — it ships to nuget.org once the M46.3 DI registration surface lands.)
 
@@ -526,28 +525,18 @@ total-score objective). Expectimax reintroduces the spawn as an explicit chance 
 *Change it:* tile patterns in `BuildTuples`; learning rate `Alpha`; depth/pruning in `Expectimax2048`; reward
 form in `Env2048.Step`.
 
-### Hearing notes — a network with labels, from sound to score (M76)
+### Any recorded network on the card — and a network that hears notes (M76)
 
-The one campaign that is no game: `--game notes` teaches the network of Mintbeats (in MintPlayer.Spark) which keys
-sound in a recording. It learns from labels, but runs on the same `CampaignRunner`. Background, decisions and
-measurements: [`prd/CONV_GRAPH_TRAINER_PRD.md`](prd/CONV_GRAPH_TRAINER_PRD.md).
+A network that is no game trains on the card too. The first one hears notes in music, for Mintbeats; its training, its
+clips and what surrounds it are in MintPlayer.Spark (`libs/music/note-hearing`), which uses the packages of this
+repository. The general parts are here. Background, decisions and measurements:
+[`prd/CONV_GRAPH_TRAINER_PRD.md`](prd/CONV_GRAPH_TRAINER_PRD.md).
 
 | Path | Role |
 |---|---|
-| [`src/MintPlayer.NoteHearing/`](../src/MintPlayer.NoteHearing/) | From sound to the picture that the network gets (`pg/front.pg`), and windows, notes and score (`pg/notes.pg`). **Polyglot, for .NET and the browser**, without ties to the rest: it moves to Spark as a package. `generated/*.ts` is a build output. |
-| [`…Campaigns/Notes/NoteNet.cs`](../src/MintPlayer.AI.ReinforcementLearning.Campaigns/Notes/NoteNet.cs) | The network, with the names of its PyTorch script. Another network is another definition: nothing below has to change for it. |
-| [`…Campaigns/Notes/NoteClips.cs`](../src/MintPlayer.AI.ReinforcementLearning.Campaigns/Notes/NoteClips.cs) · [`NoteExamples.cs`](../src/MintPlayer.AI.ReinforcementLearning.Campaigns/Notes/NoteExamples.cs) | The described set of practice clips, and the mixer that makes new examples of them. An example depends only on seed, step and place in the batch. |
-| [`…Campaigns/Notes/NotesCampaign.cs`](../src/MintPlayer.AI.ReinforcementLearning.Campaigns/Notes/NotesCampaign.cs) · [`NoteListener.cs`](../src/MintPlayer.AI.ReinforcementLearning.Campaigns/Notes/NoteListener.cs) | Training, and the score on whole recordings. The settings are chosen on unseen clips, never on the recordings. Each save writes `notes.notenet.ckpt` (to continue) and `notenet.onnx` (to use). |
 | [`Ilgpu/DeviceGraphTrainer.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraphTrainer.cs) · [`DeviceGraph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraph.cs) · [`IlgpuBackend.Graph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/IlgpuBackend.Graph.cs) | **Trains any recorded network on the card.** Run it once on the CPU with a batch of one; the graph behind the loss becomes a list of kernels, with memory that is given out again as soon as nothing reads it. It knows the operations that describe themselves with a `TensorOp` and refuses others beforehand. |
 | [`Core/Onnx/OnnxNetwork.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Onnx/OnnxNetwork.cs) | Writes a recorded network as ONNX, and reads the weights of one. Matrix convolutions are `[inputs, outputs]` here and turned round there. |
-
-```powershell
-# data/notes holds clips.json (see NoteClips) and basic-pitch.bin; the same command continues a stopped run
-dotnet run -c Release --project tools/MintPlayer.AI.ReinforcementLearning.Lab -- --game notes --data data/notes --steps 25000
-dotnet run -c Release --project tools/MintPlayer.AI.ReinforcementLearning.Bench -- notes   # time and memory of a step
-```
-
-`--viz` does not show this network: the viewer draws layers of neurons, not images.
+| [`Tests/Networks/NoteNet.cs`](../tests/MintPlayer.AI.ReinforcementLearning.Tests/Networks/NoteNet.cs) | The note network as an example: how a network is defined, recorded (`NoteNetTraining`) and compared with PyTorch. |
 
 ---
 
@@ -686,7 +675,7 @@ public sealed class CampaignRunner(TimeProvider? timeProvider = null) { … }
 | I want to… | Touch |
 |---|---|
 | Add an NN layer / activation | `Core/Nn/` (new `IModule`); add the op to `IComputeBackend` + `ManagedBackend` (+ ILGPU kernel) if it's new. |
-| Train another network on the GPU | Define it with the operations of `Core/Numerics` and give its loss to `DeviceGraphTrainer` (§9, hearing notes). A new operation needs a `TensorOp`, a case in `DeviceGraph` with its kernels, and one in `OnnxNetwork`. |
+| Train another network on the GPU | Define it with the operations of `Core/Numerics` and give its loss to `DeviceGraphTrainer` (§9, any recorded network). A new operation needs a `TensorOp`, a case in `DeviceGraph` with its kernels, and one in `OnnxNetwork`. |
 | Add a backend op | Declare in `IComputeBackend`, implement in `ManagedBackend` (reference) + `Ilgpu`, route in `AdaptiveBackend`. |
 | Switch to GPU / force CPU | Set `Backend.Current = new AdaptiveBackend()` (or `new ManagedBackend()`) at startup. |
 | Add / tune a trainer | `Core/Training/` (`DqnOptions` knobs, or a new `…Trainer.cs`). |

@@ -66,6 +66,3 @@ src/RLDemo.Web/wwwroot/levels/
 
 # Python bytecode from the level-pack importer tools.
 __pycache__/
-
-# Polyglot-generated TypeScript of the note hearing library: emitted by `dotnet build`, never committed.
-src/MintPlayer.NoteHearing/generated/

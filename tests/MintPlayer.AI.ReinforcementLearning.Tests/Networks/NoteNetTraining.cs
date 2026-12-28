@@ -1,7 +1,7 @@
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 using MintPlayer.AI.ReinforcementLearning.Core.Onnx;
 
-namespace MintPlayer.AI.ReinforcementLearning.Campaigns.Notes;
+namespace MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>Recordings of a <see cref="NoteNet"/>, from which it is compiled for the device.</summary>
 public static class NoteNetTraining
