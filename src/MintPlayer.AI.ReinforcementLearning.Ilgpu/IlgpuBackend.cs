@@ -78,7 +78,7 @@ public readonly struct AdamParams(float lr, float beta1, float beta2, float eps,
 /// <para>Device work is serialized under a lock: the single default stream is not safe for
 /// concurrent launches, and the training hot loop calls GEMM from one thread anyway.</para>
 /// </summary>
-public sealed class IlgpuBackend : IComputeBackend, IDisposable
+public sealed partial class IlgpuBackend : IComputeBackend, IDisposable
 {
     /// <summary>
     /// Max tile edge — the compile-time size of the shared-memory staging tiles (MaxTile² floats).
@@ -138,7 +138,7 @@ public sealed class IlgpuBackend : IComputeBackend, IDisposable
     /// they run identically on any machine). Default false: pick the best device — the first
     /// CUDA GPU when available, otherwise CPU.
     /// </param>
-    public IlgpuBackend(bool preferCpu = false) : this(Context.CreateDefault(), preferCpu) { }
+    public IlgpuBackend(bool preferCpu = false) : this(CreateContext(), preferCpu) { }
 
     // Owns a freshly-created context; pins to the first device SelectDevices returns (CUDA-first, else CPU).
     private IlgpuBackend(Context ownedContext, bool preferCpu)
@@ -217,7 +217,7 @@ public sealed class IlgpuBackend : IComputeBackend, IDisposable
     /// <summary>Human-readable list of every ILGPU device available on this machine.</summary>
     public static string DescribeDevices()
     {
-        using var context = Context.CreateDefault();
+        using var context = CreateContext();
         return string.Join("; ", context.Devices.Select(d => $"{d.AcceleratorType}:{d.Name}"));
     }
 

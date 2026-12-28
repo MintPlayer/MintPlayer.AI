@@ -41,7 +41,7 @@ public sealed class AdaptiveBackend : IComputeBackend, IDisposable
         // Enumerate every real GPU on ONE shared context and build a device-resident backend per device (M45). Each
         // backend = one accelerator = one lock, so they run in parallel across GPUs. When no GPU is present, drop the
         // context and stay CPU-only (the CPU accelerator would just re-measure the CPU).
-        var context = Context.CreateDefault();
+        var context = IlgpuBackend.CreateContext();
         var built = IlgpuBackend.SelectDevices(context, preferCpu: false)
             .Select(d => new IlgpuBackend(context, d)).ToList();
         _gpus = built.Where(b => b.IsGpu).ToList();
