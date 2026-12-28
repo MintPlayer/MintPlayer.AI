@@ -111,15 +111,10 @@ jobs:
       working-directory: src/RLDemo.Web/ClientApp
       run: npm ci && npm run build
 
-    # The frontend suite, which DOES feed coverage again as of M65 -- but a different report from the
-    # one M63.7 removed, and the difference is the whole point.
+    # The frontend suite. One run feeds two reports: the hand-written ClientApp code and the
+    # Polyglot-generated TypeScript twins.
     #
-    # M63.7 uploaded the Polyglot-GENERATED TypeScript twins, projected back onto the .pg sources.
-    # That was a double-count: the C# side already covers those same .pg lines at 93.9% through the
-    # #line pragmas, so it bought +0.1pp for +57s. It stays removed, and `coverageExclude` in
-    # angular.json keeps `*_solver.ts` out of this report for exactly that reason.
-    #
-    # What uploads now is the HAND-WRITTEN ClientApp code, which the C# side cannot see at all. It is
+    # The HAND-WRITTEN ClientApp code is what the C# side cannot see at all. It is
     # scoped by `coverageInclude` to the modules that have specs rather than to all of src/**: the
     # renderers, Three.js hosts and Angular components are excluded deliberately (covering them means
     # faking a 2D canvas context to assert "it called fillRect", which measures nothing).
