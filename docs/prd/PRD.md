@@ -66,7 +66,8 @@ Explicitly out of scope to prevent the scope creep every research thread warned 
   more) — *now fully planned as M12, see [§10](#10-planned-gpucuda-backend-m12)*
 - TorchSharp backend (optional *later* package, never a core dependency)
 - Multi-agent / self-play frameworks (TicTacToe/Connect-4 deferred until single-agent API is stable)
-- Distributed training, ONNX export, model-based / offline RL
+- Distributed training, model-based / offline RL. *(ONNX export was out of scope here too; the owner changed that on 2026-12-28 for the
+  note network, see `CONV_GRAPH_TRAINER_PRD.md` D3. Writing and reading are in `Core/Onnx`.)*
 - Unity/Godot adapters, netstandard multi-targeting
   *(NuGet publishing was originally out of scope here but shipped on 2026-06-11)*
 - LunarLander or anything needing a physics engine (Box2D port ≈ a project in itself)

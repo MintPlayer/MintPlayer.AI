@@ -3784,9 +3784,9 @@ the first checkpoint after a resume writes a real rung, so a store repairs itsel
 - **Close to the limit:** at one point a fruit rests above the danger line for 1.38 s of the allowed 1.5 s.
 - **Test:** `suika-demo.spec.ts` replays the plan and fails if a physics change breaks it; then regenerate the plan with the tool.
 
-## M76 — Convolution layers for a sound network, and training any network on the GPU  *(2026-12-28; branch `m76-conv-ops-graph-trainer`; issues #69 + #70 + #73, one PR; see `CONV_GRAPH_TRAINER_PRD.md`)* 🔵 planned
+## M76 — Convolution layers for a sound network, and training any network on the GPU  *(2026-12-28; branch `m76-conv-ops-graph-trainer`; issues #69 + #70 + #73, one PR; see `CONV_GRAPH_TRAINER_PRD.md`)* 🟡 built, except M76.10
 
 - **Goal:** the CPU autograd gets the layers of the Mintbeats note network (#69); a graph recorded from it is compiled into a fixed plan of kernels and buffers on the card (#70). Chess and cube trainers do not change.
 - **Spikes** (S1–S4 wait until the GPU is free): S1 `exp`/`log` on CUDA · S2 1x1 layer and its weight gradient · S3 depthwise and 3x9 kernels · S4 one block as a recorded plan against a device tensor · S5 memory of the whole network · S6 half precision, only if needed.
-- **M76.0** bitwise guard on `Conv2D`, which nothing pins today · **M76.1** operations, finite differences, PyTorch fixtures · **M76.2** AdamW and running average · **M76.2b** the sound front end (#73) · **M76.3** operation descriptors and recorder · **M76.4** kernels, buffer reuse, `DeviceGraphTrainer` · **M76.5** save and continue · **M76.6** full-size measurement and docs.
-- **Stop and ask** if S2 and S3 predict more than 2 s per training step (PyTorch: about 0.3 to 0.4 s).
+- **M76.0** bitwise guard on `Conv2D`, which nothing pins today · **M76.1** operations, finite differences, PyTorch fixtures · **M76.2** AdamW and running average · **M76.2b** the sound front end (#73) · **M76.3** operation descriptors and recorder · **M76.4** kernels, buffer reuse, `DeviceGraphTrainer` · **M76.5** save and continue · **M76.6** ONNX, written and read · **M76.7** windows, notes and score in Polyglot · **M76.8** practice material and the campaign (`--game notes`) · **M76.9** full-size measurement, training and docs · **M76.10** with the owner: the Polyglot code to Spark as a package.
+- **Stop and ask** above 5 s per training step (D8). Measured: 0.65 s, where PyTorch takes about 0.3 s in half precision.

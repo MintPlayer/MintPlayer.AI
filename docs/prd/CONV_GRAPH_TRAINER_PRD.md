@@ -264,4 +264,29 @@ training; and tensors with equal values are stored once behind an `Identity`, so
 
 ## 10. Results of the spikes
 
-*To be filled in.*
+All on the owner's RTX 3060 Laptop (6 GB), batch 16, with nothing else on the card, 2026-12-28.
+
+| | Result | So |
+|---|---|---|
+| **S1** | `exp` and `log` of ILGPU.Algorithms run on CUDA. A million values up to ±1e30: the loss is off by 1.5e-6, its gradient by 1.4e-7, nothing is infinite. 0.27 ms for a batch on the card, 37.9 ms on the host | D7 holds |
+| **S2** | 1x1, 80→160: 2.7 ms forward, 3.6 ms for the input gradient, 4.0 ms for the weight gradient, when that is summed in 176 parts (6.6 ms with 16, 4.7 with 688). Work groups of 80x64 are up to twice as fast as 64x64 | About 165 ms per step |
+| **S3** | Direct kernels: 3.3 to 3.7 ms for 5x5 with gaps of 8, 4.5 to 5.0 ms for 1x49 | About 175 ms per step. The prediction for all was 0.5 s, so the compiler was built |
+| **S4** | One block: **1,004 MB when buffers are given out again, 2,292 MB when each result has its own**, at the same 264 ms per step. The outcome is equal to the last bit | A recorded plan. A tensor on the device would need the second number for a whole network, see S5 |
+| **S5** | The whole network: **3,716 MB** against 12,595 MB. The estimate was 3.7 GB | It fits in 6 GB, and only this way. Half precision is not needed (D9), so S6 was not run |
+
+**The whole training step** first took 981 ms. A profile per kernel showed two that were slow for no good reason:
+
+- Sums over an image gave each thread a row of its own to read. Neighbouring threads now read neighbouring numbers:
+  312 → 32 ms for bias gradients, normalization and statistics together.
+- The depthwise input gradient tested at each output whether a stride had skipped it, also without a stride:
+  148 → 60 ms.
+
+It now takes **648 ms** in the bench and 660 ms in the campaign, of which 1% is waiting for examples. PyTorch takes
+about 290 ms, in half precision and with cuDNN's kernels. Most of what is left is the 3x5 and 3x9 convolutions and
+their gradients (about 130 ms) and the 1x1 layers (about 200 ms).
+
+**The same weights give the same scores.** The network that PyTorch trained for 13,775 steps, put in the C# campaign,
+scores 86.1 (50 ms) and 87.0 (100 ms) on the unseen clips and 62.1 and 64.0 on the twelve songs: in every digit
+what the Python and TypeScript scripts gave. On examples that C# mixed, its loss is 0.243, against 0.25 to 0.26 there.
+So the front end, the network, the mixing, the notes and the score agree from start to end. One trap on the way:
+matrix convolutions have their weights as `[inputs, outputs]` here and the other way round in PyTorch and ONNX.
