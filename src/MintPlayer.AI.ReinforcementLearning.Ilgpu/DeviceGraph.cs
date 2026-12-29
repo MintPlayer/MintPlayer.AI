@@ -62,6 +62,8 @@ internal sealed class DeviceGraph : IDisposable
             _losses.AddRange(root.Op is LossSumOp sum ? root.Parents.Zip(sum.Factors) : [(root, 1f)]);
         Factors = _losses.Select(l => l.Factor).ToArray();
         foreach (var node in order) Count(node);
+        if (!backward && inputs.Select((input, i) => (input, i)).FirstOrDefault(p => !order.Any(n => n.Parents.Contains(p.input))) is { input: { } unused, i: var at0 })
+            throw new ArgumentException($"The output does not use input {at0} ({string.Join('x', unused.Shape)}).");
         if (_losses.Any(l => l.Loss.Op is not LossOp)) throw new NotSupportedException("To train a network, its recording has to end with a loss.");
         foreach (var node in order) Forward(node);
         if (backward)
@@ -242,7 +244,7 @@ internal sealed class DeviceGraph : IDisposable
 
         void Data(Tensor tensor)
         {
-            if (tensor.Parents.Count == 0 && !_values.ContainsKey(tensor)) throw new NotSupportedException($"A tensor of {string.Join('x', tensor.Shape)} goes into {op!.GetType().Name} but is not one of the inputs.");
+            if (tensor.Parents.Count == 0 && !_values.ContainsKey(tensor)) throw new NotSupportedException($"A tensor of {string.Join('x', tensor.Shape)} goes into {op!.GetType().Name} but is not one of the inputs. An operation on inputs alone leaves no trace: give its outcome as an input.");
             Reads(tensor);
         }
 

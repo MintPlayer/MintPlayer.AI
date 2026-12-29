@@ -1,0 +1,82 @@
+using System.Diagnostics;
+using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using MintPlayer.AI.ReinforcementLearning.Core.Random;
+using MintPlayer.AI.ReinforcementLearning.Ilgpu;
+using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
+
+/// <summary>
+/// <c>graph-bench [note|splitter|memory]</c>: a training step on the graphics card, in time, in memory and per kernel. Run it with
+/// nothing else on the card.
+/// </summary>
+internal static class GraphBench
+{
+    private static readonly SplitterNetShape Splitter = new(Channels: 16, Levels: 3, Height: 256, Width: 512, Parts: 4, Neck: 16, Groups: 4);
+
+    public static void Run(string[] args)
+    {
+        string what = args.FirstOrDefault() ?? "";
+        if (what is "memory")
+        {
+            Memory();
+            return;
+        }
+        if (what is "" or "note")
+        {
+            var net = new NoteNet(new(), new Xoshiro256StarStar(1));
+            var (loss, inputs) = NoteNetTraining.Record(net);
+            Measure("Note network", loss, inputs, net.Parameters(), net.Buffers(), 16, new(ClipNorm: 1f, AverageDecay: 0.999f));
+        }
+        if (what is "" or "splitter")
+        {
+            var net = new SplitterNet(Splitter, new Xoshiro256StarStar(1));
+            var (loss, inputs) = net.Record();
+            Measure("U-Net", loss, inputs, net.Parameters(), [], 4, new(ClipNorm: 1f, AverageDecay: 0.999f));
+        }
+    }
+
+    private static void Measure(string name, Tensor loss, Tensor[] recorded, IEnumerable<Tensor> parameters, IEnumerable<Tensor> buffers, int batch, DeviceTrainingOptions options)
+    {
+        Tensor[] weights = [.. parameters], statistics = [.. buffers];
+        var random = new Random(1);
+        var inputs = recorded.Select((r, i) => Enumerable.Range(0, batch * r.Length).Select(_ => i == recorded.Length - 1 ? 1f : random.NextSingle()).ToArray()).ToArray();
+        foreach (bool profile in new[] { false, true })
+        {
+            using var backend = new IlgpuBackend(preferCpu: false, profile);
+            if (!backend.IsGpu) throw new InvalidOperationException("There is no graphics card here.");
+            using var trainer = new DeviceGraphTrainer(backend, loss, recorded, weights, statistics, batch, options);
+            for (int s = 0; s < 3; s++) trainer.Step(inputs, 1e-4f);
+            if (profile) backend.TakeProfile();
+            var times = new double[9];
+            for (int s = 0; s < times.Length; s++)
+            {
+                long from = Stopwatch.GetTimestamp();
+                trainer.Step(inputs, 1e-4f);
+                times[s] = Stopwatch.GetElapsedTime(from).TotalMilliseconds;
+            }
+            Array.Sort(times);
+            Console.WriteLine($"{name}, {weights.Sum(w => w.Length):N0} weights, batch {batch}{(profile ? ", with profiling" : "")}: {times[times.Length / 2]:F0} ms per step, {trainer.IntermediateBytes / 1e6:F0} MB for intermediate results");
+            if (!profile) continue;
+            var kernels = backend.TakeProfile();
+            double all = kernels.Sum(k => k.Milliseconds) / times.Length;
+            foreach (var (kernel, launches, ms) in kernels.Take(22)) Console.WriteLine($"  {ms / times.Length,7:F1} ms {ms / times.Length / all,6:P0} {launches / times.Length,4}x  {kernel}");
+            Console.WriteLine($"  {all,7:F1} ms in all");
+        }
+    }
+
+    /// <summary>What fits: the plan is made without running anything, and without a graphics card.</summary>
+    private static void Memory()
+    {
+        using var backend = new IlgpuBackend(preferCpu: true);
+        foreach (var shape in new[] { Splitter with { Channels = 8 }, Splitter, Splitter with { Channels = 24 }, Splitter with { Channels = 32 }, Splitter with { Levels = 4 } })
+        {
+            var net = new SplitterNet(shape, new Xoshiro256StarStar(1));
+            var (loss, inputs) = net.Record();
+            var row = new[] { 1, 2, 4, 6 }.Select(batch =>
+            {
+                using var trainer = new DeviceGraphTrainer(backend, loss, inputs, net.Parameters(), [], batch, new());
+                return $"batch {batch}: {trainer.IntermediateBytes / 1e6,6:F0} MB";
+            });
+            Console.WriteLine($"{shape.Channels,3} channels, {shape.Levels} levels, {net.Parameters().Sum(p => p.Length),10:N0} weights  {string.Join("   ", row)}");
+        }
+    }
+}

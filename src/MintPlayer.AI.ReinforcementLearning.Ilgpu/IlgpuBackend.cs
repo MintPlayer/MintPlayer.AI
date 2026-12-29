@@ -140,6 +140,9 @@ public sealed partial class IlgpuBackend : IComputeBackend, IDisposable
     /// </param>
     public IlgpuBackend(bool preferCpu = false) : this(CreateContext(), preferCpu) { }
 
+    /// <param name="profile">Measure how long the kernels of a <see cref="DeviceGraphTrainer"/> take, for <see cref="TakeProfile"/>.</param>
+    public IlgpuBackend(bool preferCpu, bool profile) : this(CreateContext(profile), preferCpu) => _profile = profile ? [] : null;
+
     // Owns a freshly-created context; pins to the first device SelectDevices returns (CUDA-first, else CPU).
     private IlgpuBackend(Context ownedContext, bool preferCpu)
         : this(ownedContext, SelectDevices(ownedContext, preferCpu)[0], ownsContext: true) { }
@@ -314,7 +317,10 @@ public sealed partial class IlgpuBackend : IComputeBackend, IDisposable
 
     /// <summary>Elementwise <c>a += b</c> over two equal-length resident buffers (the residual skip).</summary>
     internal void LaunchAddInto(ArrayView1D<float, Stride1D.Dense> a, ArrayView1D<float, Stride1D.Dense> b)
-        => _addInto(new Index1D((int)a.Length), a, b);
+    {
+        Mark("AddInto");
+        _addInto(new Index1D((int)a.Length), a, b);
+    }
 
     /// <summary>Device im2col: gather NCHW input <c>[B, inC·h·w]</c> into <c>cols[M, inC·k²]</c> (M=B·h·w),
     /// zero-filling padding. One thread per cols element. Caller holds the lock.</summary>
@@ -347,7 +353,10 @@ public sealed partial class IlgpuBackend : IComputeBackend, IDisposable
 
     /// <summary>ReLU backward in place: <c>grad[i] = 0 where post[i] ≤ 0</c> (post = the ReLU output).</summary>
     internal void LaunchReluBackward(ArrayView1D<float, Stride1D.Dense> grad, ArrayView1D<float, Stride1D.Dense> post)
-        => _reluBackward(new Index1D((int)grad.Length), grad, post);
+    {
+        Mark("ReluBackward");
+        _reluBackward(new Index1D((int)grad.Length), grad, post);
+    }
 
     /// <summary>LayerNorm input gradient (write to dx), one thread per row, using cached x̂ and 1/σ.</summary>
     internal void LaunchLayerNormInputGrad(ArrayView1D<float, Stride1D.Dense> dy, ArrayView1D<float, Stride1D.Dense> xhat, ArrayView1D<float, Stride1D.Dense> invStd, ArrayView1D<float, Stride1D.Dense> gamma, ArrayView1D<float, Stride1D.Dense> dx, int rows, int dim)

@@ -5,7 +5,7 @@
 branch `m77-unet-device-graph` · investigated by a three-agent sweep · builds on
 [`CONV_GRAPH_TRAINER_PRD.md`](CONV_GRAPH_TRAINER_PRD.md) (M76)*
 
-**Status: being built; M77.0 is done.** Numbers marked *(est.)* are calculated. The spikes
+**Status: being built; the table in §8 says what is done.** Numbers marked *(est.)* are calculated. The spikes
 in §6 replace them with measurements. Findings come from reading the code; what was not checked says so.
 
 ## 1. Summary
@@ -24,7 +24,7 @@ answer is a mask. The nine issues are what this library lacks for that
 | #80 | `GroupNorm` | medium | |
 | #81 | Gradients of several small batches in one step | small | #80 to be useful |
 | #83 | Several inputs in ONNX and in `CreateForward` | small | #75, #78 |
-| #82 | Profile; NVIDIA's libraries, half precision | **unknown** | all the others, for the U-Net profile |
+| #82 | Profile; NVIDIA's libraries, half precision | large | all the others, for the U-Net profile |
 
 - **Every operation goes through the same five places** (§4.1). The work is mostly repetition of a known pattern.
 - **#82 is the only real risk.** The aim is PyTorch's speed. Its fast kernels are NVIDIA's closed libraries, which C# can
@@ -242,12 +242,12 @@ the rest have to become faster too, so B or C is needed as well.
 - **NVIDIA's files do not go in our packages.** The licence of cuDNN allows distribution only as part of an application
   that meets its conditions, and forbids use that would put it under an open-source licence (clause 2.5,
   [licence](https://docs.nvidia.com/cudnn/reference/eula)). The user installs them, or points to those of PyTorch.
-- **Half precision is not built.** On top of the libraries it would save about 40 ms of about 420 *(est. from S7)*, less than
-  the 20% of D1, and it touches the memory of the whole graph. What it would still bring is half the memory. For that there
-  are small batches (#81) and GroupNorm (#80).
+- **Half precision is an option of its own** (D6), see §4.12. It is not needed for the speed: on top of the libraries it saves
+  about 40 ms of about 420 *(est. from S7)*.
 - **TF32 rounds the numbers that go in**, so a product is off by about 3e-4, where 32 bits give 1e-6. PyTorch does this by
   default in convolutions. The option says so.
-- **Profile first**, still: `DeviceTrainingOptions.Profile`, off by default. It marks **each kernel launch**, because one
+- **Profile first**, still: `new IlgpuBackend(preferCpu, profile: true)` and `TakeProfile()`, off by default (built on the backend, because the
+  context of ILGPU has to be made for it). It marks **each kernel launch**, because one
   step of the list launches up to seven. Launches pass through `Kernel(key, …)`, so the key can be the label.
 
 ### 4.11 Several inputs (#83)
@@ -258,6 +258,25 @@ the rest have to become faster too, so B or C is needed as well.
 - **Refused, with a name:** an input that the output does not use, and a tensor that is neither an input nor a weight. The
   second message also says that an operation on inputs alone leaves no trace, because that is the likely cause.
 - Several *outputs* are not needed: the parts lie side by side in one.
+
+### 4.12 Half precision, for who asks for it (#82)
+
+`DeviceTrainingOptions.HalfPrecision`, off by default. What it is for is **memory**: PyTorch's step takes 2.2 GB with it and
+3.7 without (S7), and the pictures of a splitter are large.
+
+| 16 bits | 32 bits |
+|---|---|
+| intermediate results and their gradients; what a normalization keeps | weights, their gradients, the moments, the running average, statistics, sums, losses, and the inputs as they are uploaded |
+
+- **One set of kernels.** A kernel gets the kind of its numbers as a type argument, and ILGPU compiles it for each kind. So with
+  the option off the same instructions run as now, and the hash of §7 has to stay the same.
+- **The loss is scaled**, because the gradient of one of millions of elements is too small for 16 bits. The weight gradients are
+  divided by the scale again before the norm is taken. If the norm is not finite, the step is skipped and the scale halved;
+  after 2,000 good steps in a row it is doubled. These are PyTorch's rules.
+- **A step then always waits for the card**, to know whether it was good.
+- **The scale is part of the training state**, so that a stopped run still continues exactly. Files of version 1 can still be read.
+- An input that a layer reads is converted on the card; a loss reads the 32-bit numbers. **An input above 65,504 does not fit in
+  16 bits.** For a spectrum that depends on how it is scaled, so the documentation says it.
 
 ## 5. Decisions
 
@@ -270,6 +289,7 @@ Defaults that the plan follows unless the owner says otherwise.
 | **D3** | Where do the bench and the 500 steps of the note network run? | **Decided by the owner (2026-12-29): in a temporary copy inside this repository.** Steps below the table |
 | **D4** | Is an operation to cut channels apart added? | No, no issue asks for it, and one head per part does without (§2) |
 | **D5** | What does the file of the splitter give back? | **Decided by the owner (2026-12-29): the finished parts, from two inputs** (#83), the picture and the mix. So the multiplication exists once, for training and browser. The plan had assumed one picture for both |
+| **D6** | Is half precision built, although the speed does not need it? | **Decided by the owner (2026-12-29): yes, as an option**, so that whoever uses the library decides. It replaces the outcome of D1 for half precision |
 
 **The temporary copy (D3).** `MintPlayer.NoteHearing` and `MintPlayer.NoteHearing.Training` from
 `MintPlayer.Spark/libs/music/note-hearing`, 111 KB of source without `bin` and `obj`:
@@ -300,7 +320,7 @@ themselves**: look first whether another job is using it. S1 and S5 need no card
 | **S7a** *(done)* | How fast is cuBLAS? | The 1x1 product and `WidthLinear`, forward and both gradients, in 32 and 16 bits, on ILGPU's memory and stream, beside our kernels | Way A |
 | **S7b** *(done)* | How fast is cuDNN, called from C#? | 3x3, 3x9, depthwise 5x5 and 1x49, and 2x2 transposed, forward and both gradients, 32 and 16 bits, with the files of a PyTorch install | Way B |
 | **S7c** *(done)* | What does PyTorch take per layer? | The same layers and the whole note network in PyTorch, 32 and 16 bits, on the same day | The aim of D1, and which layers are behind |
-| **S7d** *(dropped, half precision is not built)* | Does `Half` work as storage in an ILGPU kernel, and is it faster? (S6 of M76) | The 1x1 and one 3x3 product with 16-bit storage and 32-bit sums | Whether half precision also makes sense without the libraries |
+| **S7d** *(done by building it, D6)* | Does `Half` work as storage in an ILGPU kernel, and is it faster? (S6 of M76) | The 1x1 and one 3x3 product with 16-bit storage and 32-bit sums | Whether half precision also makes sense without the libraries |
 
 S2 to S4 run together with their milestone, because their kernels are the spike. **When to stop and ask:** if S2 misses
 its limit with a direct kernel as well, or if S5 says that no useful splitter fits at batch 2.
@@ -335,21 +355,21 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 
 | | Content | Issue | Spikes |
 |---|---|---|---|
-| **M77.0** | The hash command on `master`'s code; OnnxRuntime in the tests; the defaults that throw in `UnaryOp` and ONNX `Node`; the refusal tests to `Square` | | S1 |
-| **M77.1** | `ConcatChannels` | #75 | |
-| **M77.2** | `ConvTranspose2D` | #76 | S2 |
-| **M77.3** | `Mul`, `Sigmoid`, `Tanh` | #78 | |
-| **M77.4** | `WidthLinear` | #77 | S3 |
-| **M77.5** | `GroupNorm` | #80 | S4 |
-| **M77.6** | L1, squared loss, sum of losses, `LastLosses` | #79 | |
-| **M77.7** | Several inputs; `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #83, #75–#80 | S5 |
-| **M77.8** | Several batches in one step | #81 | |
-| **M77.9** | The profiler, and the profile of both networks | #82.1 | S6 |
-| **M77.10** | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's; then perhaps the depthwise kernels | #82.2–4 | S7 |
+| **M77.0** ✅ | The hash command on `master`'s code; OnnxRuntime in the tests; the defaults that throw in `UnaryOp` and ONNX `Node`; the refusal tests to `Square` | | S1 |
+| **M77.1** ✅ | `ConcatChannels` | #75 | |
+| **M77.2** ✅ | `ConvTranspose2D` | #76 | S2 |
+| **M77.3** ✅ | `Mul`, `Sigmoid`, `Tanh` | #78 | |
+| **M77.4** ✅ | `WidthLinear` | #77 | S3 |
+| **M77.5** ✅ | `GroupNorm` | #80 | S4 |
+| **M77.6** ✅ | L1, squared loss, sum of losses, `LastLosses` | #79 | |
+| **M77.7** ✅ | Several inputs; `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #83, #75–#80 | S5 |
+| **M77.8** ✅ | Several batches in one step | #81 | |
+| **M77.9** ✅ | The profiler, and the profile of both networks | #82.1 | S6 |
+| **M77.10** | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's | #82.4 | S7 |
+| **M77.10b** | Half precision, as an option (§4.12) | #82.2–3 | |
 | **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
-M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all. **If M77.10 turns out large, everything
-before it is complete and useful without it**: the issue itself calls half precision last in order of need.
+M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all.
 
 ## 9. Scope
 
@@ -374,7 +394,9 @@ would refuse the checkpoints of the note network that exist now.
 
 | **S2** (2026-12-29) | 2x2 with stride 2, 64→32 to 256x512, batch 4, with our exchanged kernels: 3.6 ms forward, 1.3 for the input gradient, 2.3 for the weight gradient; cuDNN 1.2, 0.7 and 0.8. 4x4 was not measured | The exchanged layouts are kept: a step costs what the mirror costs, because it is the same three kernels |
 | **S3** (2026-12-29) | `WidthLinear` 512→64, C = 32, H = 256, batch 4: 2.2 ms forward, 2.6 input gradient, 2.5 weight gradient; back to 512: 1.2, 1.3 and 1.4. Bias forward 0.1 and 0.5 ms. **Bias gradient 4.3 and 3.1 ms**, more than any product. cuBLAS with TF32: 0.3 to 0.5 ms per product | `AddOffset` is kept for the bias; its gradient gets a sum in two steps, as feared in §4.4 |
-| **S7** (2026-12-29) | See the tables below | Ways A and B are built with TF32; half precision is not |
+| **S5** (2026-12-29) | Intermediate results of `SplitterNet`, 256x512, 4 parts, 3 levels, batch 4: 466 MB with 8 channels, 851 with 16, 1,204 with 24, 1,556 with 32. In proportion to the batch. A fourth level adds 3% | It fits in 6 GB with room to spare; a wider network is possible, and half precision doubles that |
+| **S6** (2026-12-29) | Marks on the card cost nothing measurable: 642 against 644 ms. Note network: ordinary products about 220 ms, depthwise 182, convolutions about 150, no other kernel above 28. U-Net (16 channels, batch 4): 161 ms, of which the sums of rows 27 and convolutions about 75 | The libraries help both. After them, the sums of `GroupNorm` and the biases are the largest of the U-Net |
+| **S7** (2026-12-29) | See the tables below | Ways A and B are built with TF32; half precision as an option (D6) |
 
 **The guard of M77.0**, made with the code of `master`, each twice with the same outcome. On the card, full size:
 `92134D5BA6A0C5A6B5FB0D3294E4F9738368B884382F82963658BF3D59E2A6C7`. On the CPU accelerator, small:

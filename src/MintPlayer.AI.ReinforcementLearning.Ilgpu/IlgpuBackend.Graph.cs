@@ -138,10 +138,42 @@ public sealed partial class IlgpuBackend
     private readonly Dictionary<object, Delegate> _graphKernels = [];
 
     // ILGPU.Algorithms gives the kernels exp and log, which CUDA has not by itself.
-    internal static Context CreateContext() => Context.Create(builder => builder.Default().EnableAlgorithms());
-
-    private T Kernel<T>(object key, Func<Accelerator, T> load) where T : Delegate
+    internal static Context CreateContext(bool profile = false) => Context.Create(builder =>
     {
+        builder.Default().EnableAlgorithms();
+        if (profile) builder.Profiling();
+    });
+
+    /// <summary>A mark on the device in front of every launch: a kernel took the time from its mark to the next. Null without profiling.</summary>
+    private readonly List<(string Kernel, ProfilingMarker At)>? _profile;
+
+    internal const string BetweenKernels = "(loss out, batch in)";
+
+    internal void Mark(string kernel) => _profile?.Add((kernel, _accelerator.DefaultStream.AddProfilingMarker()));
+
+    /// <summary>
+    /// What the kernels took since the last call, the longest first. It counts those of a <see cref="DeviceGraphTrainer"/>, and
+    /// waits for the device. Reading a loss and uploading a batch have a line of their own, in which the device also waits for
+    /// whatever the host does between two steps.
+    /// </summary>
+    public IReadOnlyList<(string Kernel, int Launches, double Milliseconds)> TakeProfile()
+    {
+        if (_profile is null) throw new InvalidOperationException("This backend was made without profiling.");
+        lock (_lock)
+        {
+            if (_profile.Count == 0) return [];
+            Mark("");
+            var spans = _profile.Zip(_profile.Skip(1), (a, b) => (a.Kernel, Time: (b.At - a.At).TotalMilliseconds))
+                .GroupBy(s => s.Kernel).Select(g => (g.Key, g.Count(), g.Sum(s => s.Time))).OrderByDescending(s => s.Item3).ToArray();
+            foreach (var (_, at) in _profile) at.Dispose();
+            _profile.Clear();
+            return spans;
+        }
+    }
+
+    private T Kernel<T>(object key, Func<Accelerator, T> load, string? label = null) where T : Delegate
+    {
+        if (_profile is not null) Mark(label ?? key.ToString()!);
         if (!_graphKernels.TryGetValue(key, out var kernel)) _graphKernels[key] = kernel = load(_accelerator);
         return (T)kernel;
     }
@@ -152,7 +184,7 @@ public sealed partial class IlgpuBackend
     /// </summary>
     internal void Product<TLayout>(V a, V b, V bias, V c, TLayout layout, int parts) where TLayout : unmanaged, IProductLayout
     {
-        var kernel = Kernel(typeof(TLayout), acc => acc.LoadStreamKernel<V, V, V, V, TLayout, Index2D>(Product_Kernel<TLayout>));
+        var kernel = Kernel(typeof(TLayout), acc => acc.LoadStreamKernel<V, V, V, V, TLayout, Index2D>(Product_Kernel<TLayout>), _profile is null ? null : $"{typeof(TLayout).Name} {layout.Rows}x{layout.Cols}, {parts} parts");
         int high = Math.Min(ProductRows / ProductTile, (layout.Rows + ProductTile - 1) / ProductTile), wide = Math.Min(ProductCols / ProductTile, (layout.Cols + ProductTile - 1) / ProductTile);
         while (high * wide > _accelerator.MaxNumThreadsPerGroup)
             if (high > wide) high--; else wide--;

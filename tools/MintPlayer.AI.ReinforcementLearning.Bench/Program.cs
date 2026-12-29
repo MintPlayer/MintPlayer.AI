@@ -12,6 +12,12 @@ if (args is ["graph-hash", .. var rest])
     GraphHash.Run(cpu: rest is ["cpu"]);
     return;
 }
+// graph-bench: what a training step of the note network and of a U-Net costs, in time and memory, and which kernels take it.
+if (args is ["graph-bench", ..])
+{
+    GraphBench.Run(args[1..]);
+    return;
+}
 
 Console.WriteLine("MintPlayer.AI.ReinforcementLearning numerics spike benchmark");
 Console.WriteLine($"  hardware-accelerated SIMD: {System.Numerics.Vector.IsHardwareAccelerated}, Vector<float>.Count = {System.Numerics.Vector<float>.Count}");

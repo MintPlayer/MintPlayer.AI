@@ -17,8 +17,8 @@ public sealed class OnnxNetwork
 {
     private const int IrVersion = 8, Opset = 17, FloatType = 1, IntegerType = 7;
 
-    private readonly Tensor _output, _input;
-    private readonly int[] _inputShape;
+    private readonly Tensor _output;
+    private readonly IReadOnlyList<(string Name, Tensor Tensor, int[] Shape)> _inputs;
     private readonly List<Tensor> _order = [];
     /// <summary>What the file has under a name: the tensor, its sizes there, and whether its two sizes change places.</summary>
     private readonly Dictionary<Tensor, (string Name, int[] Dims, bool Turned)> _stored = [];
@@ -27,16 +27,30 @@ public sealed class OnnxNetwork
     /// <param name="inputShape">[channels, height, width] of one example.</param>
     /// <param name="stored">Every weight and statistic with its name in the file.</param>
     public OnnxNetwork(Tensor output, Tensor input, int[] inputShape, IEnumerable<(string Name, Tensor Tensor)> stored)
+        : this(output, [("input", input, inputShape)], stored) { }
+
+    /// <param name="output">The recorded output; the graph behind it consists of operations with a <see cref="TensorOp"/>.</param>
+    /// <param name="inputs">What goes in, each with its name in the file and [channels, height, width] of one example.</param>
+    /// <param name="stored">Every weight and statistic with its name in the file.</param>
+    public OnnxNetwork(Tensor output, IReadOnlyList<(string Name, Tensor Tensor, int[] Shape)> inputs, IEnumerable<(string Name, Tensor Tensor)> stored)
     {
-        if (inputShape is not [> 0, > 0, > 0] || inputShape[0] * inputShape[1] * inputShape[2] != input.Cols) throw new ArgumentException("The sizes of the input must be [channels, height, width] of one example.");
-        (_output, _input, _inputShape) = (output, input, inputShape);
+        foreach (var (name, input, shape) in inputs)
+            if (shape is not [> 0, > 0, > 0] || shape[0] * shape[1] * shape[2] != input.Cols) throw new ArgumentException($"The sizes of the input '{name}' must be [channels, height, width] of one example.");
+        (_output, _inputs) = (output, inputs);
         var names = stored.ToDictionary(s => s.Tensor, s => s.Name);
-        var seen = new HashSet<Tensor> { input };
+        var taken = names.Values.Append("output").ToHashSet();
+        foreach (var (name, _, _) in inputs)
+            if (!taken.Add(name)) throw new ArgumentException($"The name '{name}' is used twice.");
+        var seen = new HashSet<Tensor>(inputs.Select(i => i.Tensor));
         Visit(output);
+        foreach (var (name, input, _) in inputs)
+            if (input != output && !_order.Any(t => t.Parents.Contains(input))) throw new ArgumentException($"The output does not use the input '{name}'.");
 
         void Visit(Tensor tensor)
         {
             if (!seen.Add(tensor)) return;
+            if (tensor.Parents.Count == 0)
+                throw new ArgumentException($"A tensor of {string.Join('x', tensor.Shape)} is neither an input nor made by the network. An operation on inputs alone leaves no trace: give its outcome as an input.");
             switch (tensor.Op)
             {
                 case ConvOp { Depthwise: true, Shape: var s }:
@@ -87,9 +101,9 @@ public sealed class OnnxNetwork
     {
         var graph = new ProtoMessage();
         var constants = new List<ProtoMessage>();
-        var values = new Dictionary<Tensor, string> { [_input] = "input" };
+        var values = _inputs.ToDictionary(i => i.Tensor, i => i.Name);
         foreach (var (tensor, kept) in _stored) values[tensor] = kept.Name;
-        var shapes = new Dictionary<Tensor, int[]> { [_input] = _inputShape };
+        var shapes = _inputs.ToDictionary(i => i.Tensor, i => i.Shape);
         foreach (var tensor in _order)
         {
             values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
@@ -119,7 +133,8 @@ public sealed class OnnxNetwork
         graph.Text(2, name);
         foreach (var (tensor, (id, dims, turned)) in _stored) graph.Message(5, Initializer(id, dims, turned ? Turn(tensor.Data, tensor.Rows) : tensor.Data));
         foreach (var constant in constants) graph.Message(5, constant);
-        graph.Message(11, Value("input", _inputShape)).Message(12, Value("output", shapes[_output]));
+        foreach (var (id, _, shape) in _inputs) graph.Message(11, Value(id, shape));
+        graph.Message(12, Value("output", shapes[_output]));
 
         var model = new ProtoMessage().Int(1, IrVersion).Text(2, "MintPlayer.AI").Message(7, graph).Message(8, new ProtoMessage().Text(1, "").Int(2, Opset));
         foreach (var (key, value) in metadata ?? new Dictionary<string, string>()) model.Message(14, new ProtoMessage().Text(1, key).Text(2, value));

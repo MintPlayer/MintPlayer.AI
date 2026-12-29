@@ -160,12 +160,14 @@ public sealed class DeviceGraphTrainer : IDisposable
     {
         Check(inputs);
         _graph.AllocateMemory();
+        _backend.Mark(BetweenKernels);
         for (int i = 0; i < inputs.Count; i++) _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
         _graph.Run();
     }
 
     private float ReadLoss(ArrayView1D<float, Stride1D.Dense> from)
     {
+        _backend.Mark(BetweenKernels);
         var values = new float[from.Length];
         from.CopyToCPU(values);
         LastLosses = values;
@@ -222,8 +224,11 @@ public sealed class DeviceGraphTrainer : IDisposable
     /// </summary>
     /// <param name="output">Recorded in the mode in which it is used, from the same network.</param>
     /// <param name="average">With the running average of the weights instead of the last ones.</param>
-    public DeviceGraphForward CreateForward(Tensor output, Tensor input, int batch, bool average)
-        => new(_backend, new DeviceGraph(_backend, output, [input], _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true));
+    public DeviceGraphForward CreateForward(Tensor output, Tensor input, int batch, bool average) => CreateForward(output, [input], batch, average);
+
+    /// <summary>The same for a network with several inputs, in the order in which <see cref="DeviceGraphForward.Run(IReadOnlyList{float[]})"/> gets them.</summary>
+    public DeviceGraphForward CreateForward(Tensor output, IReadOnlyList<Tensor> inputs, int batch, bool average)
+        => new(_backend, new DeviceGraph(_backend, output, inputs, _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true));
 
     private float[] Download(MemoryBuffer1D<float, Stride1D.Dense> buffer)
     {
@@ -260,13 +265,18 @@ public sealed class DeviceGraphForward : IDisposable
 
     internal DeviceGraphForward(IlgpuBackend backend, DeviceGraph graph) => (_backend, _graph) = (backend, graph);
 
-    public float[] Run(float[] input)
+    public float[] Run(float[] input) => Run([input]);
+
+    /// <param name="inputs">The whole batch of each input.</param>
+    public float[] Run(IReadOnlyList<float[]> inputs)
     {
-        if (input.Length != _graph.Inputs[0].Length) throw new ArgumentException($"The input has {input.Length} numbers instead of {_graph.Inputs[0].Length}.");
+        if (inputs.Count != _graph.Inputs.Count) throw new ArgumentException($"The network has {_graph.Inputs.Count} inputs, not {inputs.Count}.");
+        for (int i = 0; i < inputs.Count; i++)
+            if (inputs[i].Length != _graph.Inputs[i].Length) throw new ArgumentException($"Input {i} has {inputs[i].Length} numbers instead of {_graph.Inputs[i].Length}.");
         lock (_backend.DeviceLock)
         {
             _graph.AllocateMemory();
-            _graph.View(_graph.Inputs[0]).CopyFromCPU(input);
+            for (int i = 0; i < inputs.Count; i++) _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
             _graph.Run();
             var output = new float[_graph.Output!.Length];
             _graph.View(_graph.Output).CopyToCPU(output);
