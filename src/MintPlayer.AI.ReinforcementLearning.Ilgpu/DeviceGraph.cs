@@ -33,13 +33,16 @@ internal sealed class DeviceGraph : IDisposable
     private readonly bool _backward;
     /// <summary>The losses that are trained with, in their order, and the factor of each.</summary>
     private readonly List<(Tensor Loss, float Factor)> _losses = [];
+    private readonly NvidiaCalls? _nvidia;
+    private readonly List<NvidiaCalls.Convolution> _plans = [];
     private long _top, _peak;
     private MemoryBuffer1D<float, Stride1D.Dense>? _memory;
 
     /// <param name="root">The loss (with <paramref name="backward"/>) or the output.</param>
     /// <param name="stored">Parameters and then buffers, as they lie in <paramref name="weights"/>; the gradients have the parameters at the same places.</param>
-    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse)
+    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse, NvidiaLibraries? libraries = null)
     {
+        _nvidia = libraries is null ? null : backend.Nvidia(libraries);
         (_backend, _weights, _gradients, _batch, _backward, _reuse) = (backend, weights, gradients, batch, backward, reuse);
         long at = 0;
         foreach (var tensor in stored)
@@ -90,7 +93,11 @@ internal sealed class DeviceGraph : IDisposable
         foreach (var step in _steps) step();
     }
 
-    public void Dispose() => _memory?.Dispose();
+    public void Dispose()
+    {
+        foreach (var plan in _plans) plan.Dispose();
+        _memory?.Dispose();
+    }
 
     // ── memory ──
 
@@ -330,13 +337,23 @@ internal sealed class DeviceGraph : IDisposable
             case ConvTransposeOp up:
             {
                 var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(up.Shape.Mirror));
-                _steps.Add(() => _backend.Product(weight(), View(from), bias(), View(to), new ConvInputLayout(g, bias: true), _batch * g.SH * g.SW));
+                if (_nvidia is not null)
+                {
+                    WithLibrary(Side.Input, up.Shape.Mirror, to, from, weight);
+                    _steps.Add(() => _backend.AddOffset(View(to), bias(), View(to), g.InPixels, 1));
+                }
+                else _steps.Add(() => _backend.Product(weight(), View(from), bias(), View(to), new ConvInputLayout(g, bias: true), _batch * g.SH * g.SW));
                 break;
             }
             case ConvOp conv:
             {
                 var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(conv.Shape));
                 if (conv.Depthwise) _steps.Add(() => _backend.DepthwiseForward(View(from), weight(), bias(), View(to), g));
+                else if (_nvidia is not null)
+                {
+                    WithLibrary(Side.Output, conv.Shape, from, to, weight);
+                    _steps.Add(() => _backend.AddOffset(View(to), bias(), View(to), g.OutPixels, 1));
+                }
                 else if (conv.Shape.IsPointwise)
                 {
                     var layout = new StridedLayout(g.OutC, g.InPixels, g.InC, 1, g.OutC, 0, g.InPixels, 1, g.InC * g.InPixels, g.OutC * g.InPixels, bias: true);
@@ -386,7 +403,8 @@ internal sealed class DeviceGraph : IDisposable
                 var layout = new StridedLayout(height, wide.OutWidth, wide.Width, wide.Width, 1, height * wide.Width, wide.OutWidth, 1, 0, height * wide.OutWidth, bias: false);
                 _steps.Add(() =>
                 {
-                    _backend.Product(View(from), weight(), bias(), View(to), layout, _batch);
+                    if (_nvidia is null) _backend.Product(View(from), weight(), bias(), View(to), layout, _batch);
+                    else _nvidia.Product((weight(), false, wide.OutWidth, 0), (View(from), false, wide.Width, 0), (View(to), wide.OutWidth, 0), wide.OutWidth, _batch * height, wide.Width, 1);
                     _backend.AddOffset(View(to), bias(), View(to), height, wide.OutWidth);
                 });
                 break;
@@ -549,13 +567,14 @@ internal sealed class DeviceGraph : IDisposable
             });
             Release(parts);
         }
-        else WeightBackward(g, conv.Shape.IsPointwise, from, d, dWeight);
+        else WeightBackward(conv.Shape, from, d, dWeight);
         Done(x);
 
         if (NeedsGradient(x))
         {
             var to = Allocate(x);
             if (conv.Depthwise) _steps.Add(() => _backend.DepthwiseInput(View(d), weight(), View(to), g));
+            else if (_nvidia is not null) WithLibrary(Side.Input, conv.Shape, to, d, weight);
             else if (conv.Shape.IsPointwise)
             {
                 var layout = new StridedLayout(g.InC, g.OutPixels, g.OutC, g.OutC, 1, 0, g.OutPixels, 1, g.OutC * g.OutPixels, g.InC * g.OutPixels, bias: false);
@@ -573,12 +592,13 @@ internal sealed class DeviceGraph : IDisposable
         var (x, g) = (node.Parents[0], new ConvGeometry(up.Shape.Mirror));
         var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         BiasBackward(d, g.InC, g.InPixels, dBias);
-        WeightBackward(g, pointwise: false, d, from, dWeight);
+        WeightBackward(up.Shape.Mirror, d, from, dWeight);
         Done(x);
         if (NeedsGradient(x))
         {
             var to = Allocate(x);
-            _steps.Add(() => _backend.Product(weight(), View(d), dBias, View(to), new ConvForwardLayout(g, bias: false), _batch));
+            if (_nvidia is not null) WithLibrary(Side.Output, up.Shape.Mirror, d, to, weight);
+            else _steps.Add(() => _backend.Product(weight(), View(d), dBias, View(to), new ConvForwardLayout(g, bias: false), _batch));
             Give(x, to);
         }
         Release(d);
@@ -599,22 +619,27 @@ internal sealed class DeviceGraph : IDisposable
         });
         Release(sums);
 
-        var (pieces, chunk) = Pieces(width, outWidth, height);
-        var parts = Allocate((long)_batch * pieces * size);
-        var layout = new StridedLayout(width, outWidth, height, 1, width, height * width, outWidth, 1, height * outWidth, size, bias: false, pieces, chunk);
-        _steps.Add(() =>
+        if (_nvidia is not null) _steps.Add(() => _nvidia.Product((View(d), false, outWidth, 0), (View(from), true, width, 0), (dWeight, outWidth, 0), outWidth, width, rows, 1));
+        else
         {
-            _backend.Product(View(from), View(d), dBias, View(parts), layout, _batch * pieces);
-            _backend.SumParts(View(parts), dWeight);
-        });
-        Release(parts);
+            var (pieces, chunk) = Pieces(width, outWidth, height);
+            var parts = Allocate((long)_batch * pieces * size);
+            var layout = new StridedLayout(width, outWidth, height, 1, width, height * width, outWidth, 1, height * outWidth, size, bias: false, pieces, chunk);
+            _steps.Add(() =>
+            {
+                _backend.Product(View(from), View(d), dBias, View(parts), layout, _batch * pieces);
+                _backend.SumParts(View(parts), dWeight);
+            });
+            Release(parts);
+        }
         Done(x);
 
         if (NeedsGradient(x))
         {
             var to = Allocate(x);
             var back = new StridedLayout(height, width, outWidth, outWidth, 1, height * outWidth, 1, outWidth, 0, height * width, bias: false);
-            _steps.Add(() => _backend.Product(View(d), weight(), dBias, View(to), back, _batch));
+            if (_nvidia is not null) _steps.Add(() => _nvidia.Product((weight(), true, outWidth, 0), (View(d), false, outWidth, 0), (View(to), width, 0), width, rows, outWidth, 1));
+            else _steps.Add(() => _backend.Product(View(d), weight(), dBias, View(to), back, _batch));
             Give(x, to);
         }
         Release(d);
@@ -677,19 +702,63 @@ internal sealed class DeviceGraph : IDisposable
     }
 
     /// <summary>From what a convolution read (<paramref name="x"/>) and the gradient of what it wrote (<paramref name="dy"/>); a transposed one gives them the other way round.</summary>
-    private void WeightBackward(ConvGeometry g, bool pointwise, Slot x, Slot dy, V dWeight)
+    private void WeightBackward(Conv2DShape shape, Slot x, Slot dy, V dWeight)
     {
+        if (_nvidia is not null)
+        {
+            WithLibrary(Side.Weight, shape, x, dy, () => dWeight);
+            return;
+        }
+        var g = new ConvGeometry(shape);
         var (pieces, chunk) = Pieces(g.Taps, g.OutC, g.OutPixels);
         int all = _batch * pieces, size = g.Taps * g.OutC;
         var parts = Allocate((long)all * size);
         _steps.Add(() =>
         {
-            if (pointwise)
+            if (shape.IsPointwise)
                 _backend.Product(View(x), View(dy), dWeight, View(parts), new StridedLayout(g.InC, g.OutC, g.OutPixels, g.OutPixels, 1, g.InC * g.OutPixels, 1, g.OutPixels, g.OutC * g.OutPixels, size, bias: false, pieces, chunk), all);
             else _backend.Product(View(x), View(dy), dWeight, View(parts), new ConvWeightLayout(g, pieces, chunk), all);
             _backend.SumParts(View(parts), dWeight);
         });
         Release(parts);
+    }
+
+    /// <summary>One direction of a convolution with NVIDIA's libraries: from two of <paramref name="x"/>, <paramref name="y"/> and <paramref name="weight"/> to the third.</summary>
+    private void WithLibrary(Side side, Conv2DShape s, Slot x, Slot y, Func<V> weight)
+    {
+        var nvidia = _nvidia!;
+        int size = s.InC * s.KH * s.KW * s.OutC;
+        if (s.IsPointwise)
+        {
+            // An image has the numbers of a channel next to each other, so a channel is what cuBLAS calls a column.
+            int pixels = s.InH * s.InW;
+            long nextX = (long)s.InC * pixels, nextY = (long)s.OutC * pixels;
+            if (side == Side.Output) _steps.Add(() => nvidia.Product((View(x), false, pixels, nextX), (weight(), true, s.OutC, 0), (View(y), pixels, nextY), pixels, s.OutC, s.InC, _batch));
+            else if (side == Side.Input) _steps.Add(() => nvidia.Product((View(y), false, pixels, nextY), (weight(), false, s.OutC, 0), (View(x), pixels, nextX), pixels, s.InC, s.OutC, _batch));
+            else
+            {
+                var parts = Allocate((long)_batch * size);
+                _steps.Add(() =>
+                {
+                    nvidia.Product((View(y), true, pixels, nextY), (View(x), false, pixels, nextX), (View(parts), s.OutC, size), s.OutC, s.InC, pixels, _batch);
+                    _backend.SumParts(View(parts), weight());
+                });
+                Release(parts);
+            }
+            return;
+        }
+
+        var plan = nvidia.Plan(s, _batch, side);
+        _plans.Add(plan);
+        Slot turned = Allocate(size), work = Allocate(plan.Workspace);
+        _steps.Add(() =>
+        {
+            if (side != Side.Weight) _backend.Turn(weight(), View(turned), s.OutC);
+            plan.Run(View(x), View(turned), View(y), View(work));
+            if (side == Side.Weight) _backend.Turn(View(turned), weight(), size / s.OutC);
+        });
+        Release(turned);
+        Release(work);
     }
 
     /// <summary>A gradient for <paramref name="tensor"/>, whose place now belongs to it; a second one is added to the first.</summary>

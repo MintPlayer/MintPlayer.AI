@@ -9,8 +9,9 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// <summary>How a <see cref="DeviceGraphTrainer"/> learns: AdamW, clipping of the global gradient norm, and a running average of the weights.</summary>
 /// <param name="AverageDecay">0 for no running average.</param>
 /// <param name="ReuseBuffers">False gives every intermediate result memory of its own, to compare with.</param>
+/// <param name="Libraries">Let NVIDIA's libraries do the matrix products and convolutions. The last digits differ from those of our own kernels.</param>
 public sealed record DeviceTrainingOptions(float WeightDecay = 1e-2f, float Beta1 = 0.9f, float Beta2 = 0.999f, float Epsilon = 1e-8f,
-    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true);
+    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true, NvidiaLibraries? Libraries = null);
 
 /// <summary>
 /// Trains a network on the device from a recording of it, so that a new network needs no trainer of its own (PLAN
@@ -49,6 +50,7 @@ public sealed class DeviceGraphTrainer : IDisposable
         var acc = backend.Accelerator;
         lock (backend.DeviceLock)
         {
+            if (options.Libraries is not null) backend.Nvidia(options.Libraries); // refuses before anything is allocated
             _weights = acc.Allocate1D<float>(all);
             _gradients = Zeros(_trainable);
             _m = Zeros(_trainable);
@@ -57,7 +59,7 @@ public sealed class DeviceGraphTrainer : IDisposable
             _rows = Zeros((_trainable + 1023) / 1024);
             _blocks = Zeros(((int)_rows.Length + 63) / 64);
             _squaredNorm = Zeros(1);
-            _graph = new DeviceGraph(backend, loss, inputs, _stored, () => _weights.View, _gradients.View, batch, backward: true, options.ReuseBuffers);
+            _graph = new DeviceGraph(backend, loss, inputs, _stored, () => _weights.View, _gradients.View, batch, backward: true, options.ReuseBuffers, options.Libraries);
             CopyFromNetwork();
         }
 
@@ -228,7 +230,7 @@ public sealed class DeviceGraphTrainer : IDisposable
 
     /// <summary>The same for a network with several inputs, in the order in which <see cref="DeviceGraphForward.Run(IReadOnlyList{float[]})"/> gets them.</summary>
     public DeviceGraphForward CreateForward(Tensor output, IReadOnlyList<Tensor> inputs, int batch, bool average)
-        => new(_backend, new DeviceGraph(_backend, output, inputs, _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true));
+        => new(_backend, new DeviceGraph(_backend, output, inputs, _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true, _options.Libraries));
 
     private float[] Download(MemoryBuffer1D<float, Stride1D.Dense> buffer)
     {

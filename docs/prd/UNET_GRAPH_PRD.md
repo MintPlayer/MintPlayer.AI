@@ -365,7 +365,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.7** ✅ | Several inputs; `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #83, #75–#80 | S5 |
 | **M77.8** ✅ | Several batches in one step | #81 | |
 | **M77.9** ✅ | The profiler, and the profile of both networks | #82.1 | S6 |
-| **M77.10** | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's | #82.4 | S7 |
+| **M77.10** ✅ | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's | #82.4 | S7 |
 | **M77.10b** | Half precision, as an option (§4.12) | #82.2–3 | |
 | **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
@@ -401,6 +401,21 @@ would refuse the checkpoints of the note network that exist now.
 **The guard of M77.0**, made with the code of `master`, each twice with the same outcome. On the card, full size:
 `92134D5BA6A0C5A6B5FB0D3294E4F9738368B884382F82963658BF3D59E2A6C7`. On the CPU accelerator, small:
 `7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`. Both count on the owner's computer only.
+
+### M77.10: the libraries built in, measured
+
+`graph-bench`, same card, middle of 9 steps, loss read every step. PyTorch's numbers are those of S7.
+
+| Whole training step | Our kernels | Libraries, 32 bits | Libraries, TF32 |
+|---|---|---|---|
+| Note network, batch 16 | 642 ms | 489 ms (PyTorch 491) | **419 ms** (PyTorch 403) |
+| `SplitterNet`, 16 channels, 256x512, batch 4 | 159 ms | 98 ms | **94 ms** |
+
+- **The target of 1.25x PyTorch is met**: 1.04x with TF32, equal in 32 bits.
+- What is left of the note network is mostly our own depthwise kernels (180 ms), which are faster than cuDNN's.
+- `new DeviceTrainingOptions(Libraries: new(folder))`. With `FullPrecision: true` the gradients agree with ours within 1e-4, with
+  TF32 within 1e-2. If the libraries or the card are missing, the trainer says so instead of quietly running slower.
+- The tests need `MINTPLAYER_NVIDIA_LIBRARIES` (the folder) and an NVIDIA card. Elsewhere, CI included, they show up as skipped.
 
 ### S7: beside PyTorch
 

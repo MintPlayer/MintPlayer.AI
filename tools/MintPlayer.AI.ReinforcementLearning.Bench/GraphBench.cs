@@ -5,8 +5,8 @@ using MintPlayer.AI.ReinforcementLearning.Ilgpu;
 using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>
-/// <c>graph-bench [note|splitter|memory]</c>: a training step on the graphics card, in time, in memory and per kernel. Run it with
-/// nothing else on the card.
+/// <c>graph-bench [note|splitter|memory] [folder of NVIDIA's libraries] [full]</c>: a training step on the graphics card, in time, in
+/// memory and per kernel. Run it with nothing else on the card.
 /// </summary>
 internal static class GraphBench
 {
@@ -15,6 +15,7 @@ internal static class GraphBench
     public static void Run(string[] args)
     {
         string what = args.FirstOrDefault() ?? "";
+        var options = new DeviceTrainingOptions(ClipNorm: 1f, AverageDecay: 0.999f, Libraries: args.Length > 1 ? new(args[1], args.Contains("full")) : null);
         if (what is "memory")
         {
             Memory();
@@ -24,13 +25,13 @@ internal static class GraphBench
         {
             var net = new NoteNet(new(), new Xoshiro256StarStar(1));
             var (loss, inputs) = NoteNetTraining.Record(net);
-            Measure("Note network", loss, inputs, net.Parameters(), net.Buffers(), 16, new(ClipNorm: 1f, AverageDecay: 0.999f));
+            Measure("Note network", loss, inputs, net.Parameters(), net.Buffers(), 16, options);
         }
         if (what is "" or "splitter")
         {
             var net = new SplitterNet(Splitter, new Xoshiro256StarStar(1));
             var (loss, inputs) = net.Record();
-            Measure("U-Net", loss, inputs, net.Parameters(), [], 4, new(ClipNorm: 1f, AverageDecay: 0.999f));
+            Measure("U-Net", loss, inputs, net.Parameters(), [], 4, options);
         }
     }
 

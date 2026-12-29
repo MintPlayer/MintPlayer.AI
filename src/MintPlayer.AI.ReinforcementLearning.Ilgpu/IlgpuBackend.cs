@@ -895,6 +895,7 @@ public sealed partial class IlgpuBackend : IComputeBackend, IDisposable
 
     public void Dispose()
     {
+        foreach (var calls in _nvidia.Values) calls.Dispose();
         _accelerator.Dispose();
         if (_ownsContext) _context.Dispose(); // a shared context (multi-GPU) is owned + disposed by the caller
     }
