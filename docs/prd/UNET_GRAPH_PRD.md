@@ -1,7 +1,7 @@
 # PRD: everything a U-Net needs to train on the card (M77)
 
 *2026-12-29 · issues [#75](https://github.com/MintPlayer/MintPlayer.AI/issues/75) to
-[#82](https://github.com/MintPlayer/MintPlayer.AI/issues/82), delivered in **one pull request** ·
+[#83](https://github.com/MintPlayer/MintPlayer.AI/issues/83), delivered in **one pull request** ·
 branch `m77-unet-device-graph` · investigated by a three-agent sweep · builds on
 [`CONV_GRAPH_TRAINER_PRD.md`](CONV_GRAPH_TRAINER_PRD.md) (M76)*
 
@@ -11,7 +11,8 @@ in §6 replace them with measurements. Findings come from reading the code; what
 ## 1. Summary
 
 Mintbeats will train a network that splits music into voice, bass, drums and the rest. The network is a U-Net whose
-answer is a mask. The eight issues are what `DeviceGraphTrainer` lacks for that:
+answer is a mask. The nine issues are what this library lacks for that
+(#83 was added while the plan was discussed):
 
 | Issue | What | Size | Depends on |
 |---|---|---|---|
@@ -22,6 +23,7 @@ answer is a mask. The eight issues are what `DeviceGraphTrainer` lacks for that:
 | #79 | L1 and squared loss, weighted sum of losses | medium | |
 | #80 | `GroupNorm` | medium | |
 | #81 | Gradients of several small batches in one step | small | #80 to be useful |
+| #83 | Several inputs in ONNX and in `CreateForward` | small | #75, #78 |
 | #82 | Profile; NVIDIA's libraries, half precision | **unknown** | all the others, for the U-Net profile |
 
 - **Every operation goes through the same five places** (§4.1). The work is mostly repetition of a known pattern.
@@ -35,20 +37,29 @@ The issues ask for several "small U-Nets". There will be **one**, `SplitterNet`,
 It uses every new operation, and its full-size version serves the profile (S6) and the memory plan (S5).
 
 ```
-x [N, 2, H, W]                                          the mix; also the second factor of every mask
+picture [N, 2, H, W]                                    loudness, left and right: what the network reads
+mix     [N, 4, H, W]                                    plain spectrum, re L, re R, im L, im R: what is masked
+
 Conv 2->C  3x3                     GroupNorm  ReLU  --------------.  skip
 Conv C->2C 2x2 stride 2            GroupNorm  ReLU                |
 x + WidthLinear(W/2 -> B -> W/2)   GroupNorm  ReLU                |
 ConvTranspose 2C->C 2x2 stride 2   GroupNorm  ReLU                |
 ConcatChannels(up, skip)  2C  <-----------------------------------'
 Conv 2C->C 3x3                     GroupNorm  Tanh  *  Sigmoid gate     Mul of two results
-per part p:  Conv1x1 C->2, Sigmoid, Mul with x                          Mul with an input
+per part p:  s = Sigmoid(Conv1x1 C->2)                                  a share for left and right
+             part = ConcatChannels(s, s) * mix                          Mul with an input
+output = the parts together, 4 per part                                 ConcatChannels
 loss = sum of L1(part p) + factor * SquaredLoss(sum of the parts)
 ```
 
 **One head per part, on purpose.** The error for the sum of all parts needs that sum inside the graph. No issue asks for
 an operation that cuts channels apart, so with all parts in one result it could not be formed. Separate heads need only
 `Add`. For ONNX, which has one output here, `ConcatChannels` puts the parts together at the end.
+
+**The share is repeated, not the mix.** A share counts for the real and the imaginary number of its spot. #83 proposes to
+repeat the mix with `ConcatChannels` as well, for all parts at once. **That does not work today:** an operation on inputs
+alone is not recorded (`Tensor.cs`, `MakeResult`), so the graph and the ONNX writer would refuse its result. With one head
+per part, only the share has to be repeated, and that comes from the network.
 
 Full size for the measurements: H = 256, W = 512, batch 4. C and the depth follow from S5.
 
@@ -68,7 +79,8 @@ G = `IlgpuBackend.Graph.cs`, D = `DeviceGraph.cs`, T = `DeviceGraphTrainer.cs`.
 | `Forward` releases only `Parents[0]`; operations with two data inputs release the other themselves | D:314, D:257 | `Mul` and `ConcatChannels` must do the same |
 | Gradients are overwritten, never cleared, and a parameter is used in one place | G:226, D:212 | The sum of #81 needs its own buffer, as the issue suspected |
 | An operation on inputs alone is not recorded | `Tensor.cs:134` | `Mul(x, y)` of two inputs is refused by the graph. Correct, but the message should say why |
-| ONNX: sizes come from the first parent; one node per operation; numbers are floats only; one input, one output | `OnnxNetwork.cs:84-90,140-148` | §4.8 |
+| ONNX: sizes come from the first parent; one node per operation; numbers are floats only; one input, one output | `OnnxNetwork.cs:84-90,140-148` | §4.8, §4.11 |
+| **The graph on the card takes several inputs already**; only `CreateForward` and `DeviceGraphForward.Run` pass on one | D:39, T:171, T:209 | #83 is small |
 | In ONNX `Node`, an operation without a case is written as **`Add`** | `OnnxNetwork.cs:121` | Becomes an exception |
 | The switches of `UnaryOp` have no default | `IComputeBackend.cs:229-248` | A forgotten case would silently do nothing. They get a default that throws |
 | The names `t{values.Count}` in a file are fixed by a byte-for-byte test | `OnnxNetworkTests.cs:39` | Extra nodes and values get names derived from their tensor, without counting along |
@@ -235,6 +247,15 @@ the rest have to become faster too, so B or C is needed as well.
 - **Profile first**, still: `DeviceTrainingOptions.Profile`, off by default. It marks **each kernel launch**, because one
   step of the list launches up to seven. Launches pass through `Kernel(key, …)`, so the key can be the label.
 
+### 4.11 Several inputs (#83)
+
+- **`OnnxNetwork`** gets a constructor with a list of inputs, each with a name and `[channels, height, width]`. The present
+  one calls it with one input named `input`, and gives the same file, byte for byte.
+- **`CreateForward`** takes a list of inputs and `Run` one array for each. The present forms stay.
+- **Refused, with a name:** an input that the output does not use, and a tensor that is neither an input nor a weight. The
+  second message also says that an operation on inputs alone leaves no trace, because that is the likely cause.
+- Several *outputs* are not needed: the parts lie side by side in one.
+
 ## 5. Decisions
 
 Defaults that the plan follows unless the owner says otherwise.
@@ -245,7 +266,7 @@ Defaults that the plan follows unless the owner says otherwise.
 | **D2** | How is an ONNX file run in a test? | `Microsoft.ML.OnnxRuntime` as a dependency of the **test project only**. It is what the browser uses as well, so it tests the real thing. The published packages stay free of it. S1 confirms |
 | **D3** | Where does the check of the note network's 500 steps run? | In a local MintPlayer.Spark checkout that points to this branch's projects, by hand, without a commit there. Only if half precision is built |
 | **D4** | Is an operation to cut channels apart added? | No, no issue asks for it, and one head per part does without (§2) |
-| **D5** | Several inputs in ONNX and in `CreateForward`? | No. The mix is both the input and the factor of the mask, so one is enough. **If the splitter gets one picture and masks another** (for example loudness in, complex numbers masked), the mask can be the output and the product is left to the caller |
+| **D5** | What does the file of the splitter give back? | **Decided by the owner (2026-12-29): the finished parts, from two inputs** (#83), the picture and the mix. So the multiplication exists once, for training and browser. The plan had assumed one picture for both |
 
 ## 6. Spikes
 
@@ -288,7 +309,7 @@ its limit with a direct kernel as well, or if S5 says that no useful splitter fi
 - **GroupNorm:** one example alone and in two different batches, compared bitwise, on the CPU and through the graph.
 - **Several batches:** 4 of 2 against 1 of 8 without BatchNorm, within a tolerance; a list with one batch against the old
   `Step`, bitwise; save and continue in between.
-- **ONNX:** write, run and compare the whole `SplitterNet`; write and read back every kind of weight. `Conv2D` with
+- **ONNX:** write, run and compare the whole `SplitterNet` with its two inputs, also through `CreateForward`; write and read back every kind of weight. `Conv2D` with
   stride 2 and then `ConvTranspose2D` gives the first size back.
 - **By hand on the card:** all of the above with `MINTPLAYER_TEST_GPU=1`, because CI has no card and its work groups are
   smaller.
@@ -308,7 +329,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.4** | `WidthLinear` | #77 | S3 |
 | **M77.5** | `GroupNorm` | #80 | S4 |
 | **M77.6** | L1, squared loss, sum of losses, `LastLosses` | #79 | |
-| **M77.7** | `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #75–#80 | S5 |
+| **M77.7** | Several inputs; `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #83, #75–#80 | S5 |
 | **M77.8** | Several batches in one step | #81 | |
 | **M77.9** | The profiler, and the profile of both networks | #82.1 | S6 |
 | **M77.10** | S7, then cuBLAS, cuDNN, half precision or better kernels, as far as D1 asks | #82.2–4 | S7a–d |
@@ -322,7 +343,8 @@ before it is complete and useful without it**: the issue itself calls half preci
 **Out:**
 
 - The splitter itself: its practice material, sound front end, training and scores. That is Mintbeats' work.
-- An operation to cut channels apart (D4); several inputs or outputs in ONNX (D5).
+- An operation to cut channels apart (D4); several outputs in ONNX.
+- Making the picture and the mix from sound: Mintbeats writes that once in Polyglot, for training and browser (#83).
 - Dilation and output padding in `ConvTranspose2D`; recurrent layers and attention.
 - Weight decay that skips normalizations: AdamW treats all parameters alike, as in M76.
 - The chess and cube trainers. They do not use this graph.
