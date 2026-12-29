@@ -15,10 +15,10 @@ namespace MintPlayer.AI.ReinforcementLearning.Core.Onnx;
 /// </summary>
 public sealed class OnnxNetwork
 {
-    private const int IrVersion = 8, Opset = 17, FloatType = 1;
+    private const int IrVersion = 8, Opset = 17, FloatType = 1, IntegerType = 7;
 
-    private readonly Tensor _output, _input;
-    private readonly int[] _inputShape;
+    private readonly Tensor _output;
+    private readonly IReadOnlyList<(string Name, Tensor Tensor, int[] Shape)> _inputs;
     private readonly List<Tensor> _order = [];
     /// <summary>What the file has under a name: the tensor, its sizes there, and whether its two sizes change places.</summary>
     private readonly Dictionary<Tensor, (string Name, int[] Dims, bool Turned)> _stored = [];
@@ -27,16 +27,30 @@ public sealed class OnnxNetwork
     /// <param name="inputShape">[channels, height, width] of one example.</param>
     /// <param name="stored">Every weight and statistic with its name in the file.</param>
     public OnnxNetwork(Tensor output, Tensor input, int[] inputShape, IEnumerable<(string Name, Tensor Tensor)> stored)
+        : this(output, [("input", input, inputShape)], stored) { }
+
+    /// <param name="output">The recorded output; the graph behind it consists of operations with a <see cref="TensorOp"/>.</param>
+    /// <param name="inputs">What goes in, each with its name in the file and [channels, height, width] of one example.</param>
+    /// <param name="stored">Every weight and statistic with its name in the file.</param>
+    public OnnxNetwork(Tensor output, IReadOnlyList<(string Name, Tensor Tensor, int[] Shape)> inputs, IEnumerable<(string Name, Tensor Tensor)> stored)
     {
-        if (inputShape is not [> 0, > 0, > 0] || inputShape[0] * inputShape[1] * inputShape[2] != input.Cols) throw new ArgumentException("The sizes of the input must be [channels, height, width] of one example.");
-        (_output, _input, _inputShape) = (output, input, inputShape);
+        foreach (var (name, input, shape) in inputs)
+            if (shape is not [> 0, > 0, > 0] || shape[0] * shape[1] * shape[2] != input.Cols) throw new ArgumentException($"The sizes of the input '{name}' must be [channels, height, width] of one example.");
+        (_output, _inputs) = (output, inputs);
         var names = stored.ToDictionary(s => s.Tensor, s => s.Name);
-        var seen = new HashSet<Tensor> { input };
+        var taken = names.Values.Append("output").ToHashSet();
+        foreach (var (name, _, _) in inputs)
+            if (!taken.Add(name)) throw new ArgumentException($"The name '{name}' is used twice.");
+        var seen = new HashSet<Tensor>(inputs.Select(i => i.Tensor));
         Visit(output);
+        foreach (var (name, input, _) in inputs)
+            if (input != output && !_order.Any(t => t.Parents.Contains(input))) throw new ArgumentException($"The output does not use the input '{name}'.");
 
         void Visit(Tensor tensor)
         {
             if (!seen.Add(tensor)) return;
+            if (tensor.Parents.Count == 0)
+                throw new ArgumentException($"A tensor of {string.Join('x', tensor.Shape)} is neither an input nor made by the network. An operation on inputs alone leaves no trace: give its outcome as an input.");
             switch (tensor.Op)
             {
                 case ConvOp { Depthwise: true, Shape: var s }:
@@ -55,7 +69,18 @@ public sealed class OnnxNetwork
                 case ChannelOffsetOp offset:
                     Keep(tensor.Parents[1], [1, offset.Channels, 1, offset.Width]);
                     break;
-                case AddOp or ReluOp:
+                case ConvTransposeOp { Shape: var s }: // [outputs, inputs] here, inputs first there
+                    Keep(tensor.Parents[1], [s.InC, s.OutC, s.KH, s.KW], turned: true);
+                    Keep(tensor.Parents[2], [s.OutC]);
+                    break;
+                case WidthLinearOp wide: // a Linear of PyTorch: outputs first
+                    Keep(tensor.Parents[1], [wide.OutWidth, wide.Width], turned: true);
+                    Keep(tensor.Parents[2], [wide.OutWidth]);
+                    break;
+                case GroupNormOp norm:
+                    foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [norm.Channels]);
+                    break;
+                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp:
                     break;
                 default:
                     throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
@@ -75,24 +100,88 @@ public sealed class OnnxNetwork
     public void Write(Stream stream, string name, IReadOnlyDictionary<string, string>? metadata = null)
     {
         var graph = new ProtoMessage();
-        var values = new Dictionary<Tensor, string> { [_input] = "input" };
+        var constants = new List<ProtoMessage>();
+        var values = _inputs.ToDictionary(i => i.Tensor, i => i.Name);
         foreach (var (tensor, kept) in _stored) values[tensor] = kept.Name;
-        var shapes = new Dictionary<Tensor, int[]> { [_input] = _inputShape };
+        var shapes = _inputs.ToDictionary(i => i.Tensor, i => i.Shape);
         foreach (var tensor in _order)
         {
             values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
             int[] from = shapes[tensor.Parents[0]];
-            shapes[tensor] = tensor.Op is ConvOp { Shape: var s } ? s.IsPointwise ? [s.OutC, from[1], from[2]] : [s.OutC, s.OutH, s.OutW] : from;
-            graph.Message(1, Node(tensor, values));
+            shapes[tensor] = tensor.Op switch
+            {
+                ConvOp { Shape: { IsPointwise: true } s } => [s.OutC, from[1], from[2]],
+                ConvOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
+                ConvTransposeOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
+                ConcatOp c => [c.ChannelsA + c.ChannelsB, c.Height, c.Width],
+                WidthLinearOp wide => [wide.Channels, wide.Height, wide.OutWidth],
+                _ => from,
+            };
+            switch (tensor.Op)
+            {
+                case WidthLinearOp:
+                    Wide(tensor);
+                    break;
+                case GroupNormOp norm:
+                    Groups(tensor, norm, from);
+                    break;
+                default:
+                    graph.Message(1, Node(tensor, values));
+                    break;
+            }
         }
         graph.Text(2, name);
         foreach (var (tensor, (id, dims, turned)) in _stored) graph.Message(5, Initializer(id, dims, turned ? Turn(tensor.Data, tensor.Rows) : tensor.Data));
-        graph.Message(11, Value("input", _inputShape)).Message(12, Value("output", shapes[_output]));
+        foreach (var constant in constants) graph.Message(5, constant);
+        foreach (var (id, _, shape) in _inputs) graph.Message(11, Value(id, shape));
+        graph.Message(12, Value("output", shapes[_output]));
 
         var model = new ProtoMessage().Int(1, IrVersion).Text(2, "MintPlayer.AI").Message(7, graph).Message(8, new ProtoMessage().Text(1, "").Int(2, Opset));
         foreach (var (key, value) in metadata ?? new Dictionary<string, string>()) model.Message(14, new ProtoMessage().Text(1, key).Text(2, value));
         model.CopyTo(stream);
+
+        // These two are several nodes, as PyTorch writes them, so that the weights have its names and sizes.
+        void Wide(Tensor tensor)
+        {
+            string y = values[tensor];
+            Add("Transpose", $"{y}_weight", [values[tensor.Parents[1]]]);
+            Add("MatMul", $"{y}_product", [values[tensor.Parents[0]], $"{y}_weight"]);
+            Add("Add", y, [$"{y}_product", values[tensor.Parents[2]]]);
+        }
+
+        void Groups(Tensor tensor, GroupNormOp norm, int[] shape)
+        {
+            // GroupNormalization came after this opset: normalize every group as if it were a channel. A size of 0 means: as it was.
+            string y = values[tensor];
+            constants.Add(Sizes($"{y}_groups", 0, norm.Groups, -1));
+            constants.Add(Sizes($"{y}_image", [0, .. shape]));
+            constants.Add(Sizes($"{y}_axes", 1, 2));
+            constants.Add(Initializer($"{y}_one", [norm.Groups], [.. Enumerable.Repeat(1f, norm.Groups)]));
+            constants.Add(Initializer($"{y}_zero", [norm.Groups], new float[norm.Groups]));
+            Add("Reshape", $"{y}_grouped", [values[tensor.Parents[0]], $"{y}_groups"]);
+            Add("InstanceNormalization", $"{y}_normalized", [$"{y}_grouped", $"{y}_one", $"{y}_zero"], new ProtoMessage().Text(1, "epsilon").Int(20, 1).Float(2, norm.Epsilon));
+            Add("Reshape", $"{y}_back", [$"{y}_normalized", $"{y}_image"]);
+            Add("Unsqueeze", $"{y}_scale", [values[tensor.Parents[1]], $"{y}_axes"]);
+            Add("Mul", $"{y}_scaled", [$"{y}_back", $"{y}_scale"]);
+            Add("Unsqueeze", $"{y}_shift", [values[tensor.Parents[2]], $"{y}_axes"]);
+            Add("Add", y, [$"{y}_scaled", $"{y}_shift"]);
+        }
+
+        void Add(string kind, string output, string[] inputs, params ProtoMessage[] attributes) => graph.Message(1, NodeOf(kind, output, inputs, attributes));
     }
+
+    private static ProtoMessage NodeOf(string kind, string output, IEnumerable<string> inputs, IEnumerable<ProtoMessage> attributes)
+    {
+        var node = new ProtoMessage();
+        foreach (string input in inputs) node.Text(1, input);
+        node.Text(2, output).Text(3, output).Text(4, kind);
+        foreach (var attribute in attributes) node.Message(5, attribute);
+        return node;
+    }
+
+    /// <summary>Whole numbers, such as the sizes for a <c>Reshape</c>.</summary>
+    private static ProtoMessage Sizes(string name, params int[] sizes)
+        => new ProtoMessage().Int(1, sizes.Length).Int(2, IntegerType).Text(8, name).Bytes(9, MemoryMarshal.AsBytes(sizes.Select(s => (long)s).ToArray().AsSpan()));
 
     private static ProtoMessage Node(Tensor tensor, Dictionary<Tensor, string> values)
     {
@@ -115,18 +204,35 @@ public sealed class OnnxNetwork
                 attributes.Add(Attribute("epsilon", 1).Float(2, norm.Epsilon));
                 attributes.Add(Attribute("momentum", 1).Float(2, 1f - norm.Momentum)); // what stays, instead of what comes in
                 break;
+            case ConvTransposeOp { Shape: var s }:
+                kind = "ConvTranspose";
+                Integers("kernel_shape", s.KH, s.KW);
+                Integers("pads", s.PadH, s.PadW, s.PadH, s.PadW);
+                Integers("strides", s.StrideH, s.StrideW);
+                break;
+            case ConcatOp:
+                kind = "Concat";
+                attributes.Add(Attribute("axis", 2).Int(3, 1));
+                break;
             case ReluOp:
                 kind = "Relu";
                 break;
-            default:
+            case SigmoidOp:
+                kind = "Sigmoid";
+                break;
+            case TanhOp:
+                kind = "Tanh";
+                break;
+            case MulOp:
+                kind = "Mul";
+                break;
+            case AddOp or ChannelOffsetOp:
                 kind = "Add";
                 break;
+            default:
+                throw new NotSupportedException($"There is no ONNX for {tensor.Op}.");
         }
-        var node = new ProtoMessage();
-        foreach (var input in inputs) node.Text(1, values[input]);
-        node.Text(2, values[tensor]).Text(3, values[tensor]).Text(4, kind);
-        foreach (var attribute in attributes) node.Message(5, attribute);
-        return node;
+        return NodeOf(kind, values[tensor], inputs.Select(i => values[i]), attributes);
 
         static ProtoMessage Attribute(string name, int type) => new ProtoMessage().Text(1, name).Int(20, type);
         void Integers(string name, params int[] numbers)

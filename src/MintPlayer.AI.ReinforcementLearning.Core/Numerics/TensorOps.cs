@@ -7,6 +7,9 @@ public sealed partial class Tensor
 {
     private static readonly AddOp AddDescription = new();
     private static readonly ReluOp ReluDescription = new();
+    private static readonly MulOp MulDescription = new();
+    private static readonly SigmoidOp SigmoidDescription = new();
+    private static readonly TanhOp TanhDescription = new();
 
     /// <summary>[m,k] · [k,n] → [m,n]</summary>
     public Tensor MatMul(Tensor other)
@@ -107,7 +110,7 @@ public sealed partial class Tensor
                 other.EnsureGrad();
                 Backend.Current.MulAddInto(other.Grad!, Data, result.Grad!);
             }
-        });
+        }, MulDescription);
     }
 
     public Tensor MulScalar(float scalar)
@@ -128,6 +131,7 @@ public sealed partial class Tensor
     public Tensor Square() => MapOp(UnaryOp.Square);
     public Tensor Relu() => MapOp(UnaryOp.Relu);
     public Tensor Tanh() => MapOp(UnaryOp.Tanh);
+    public Tensor Sigmoid() => MapOp(UnaryOp.Sigmoid);
     public Tensor Exp() => MapOp(UnaryOp.Exp);
     public Tensor Log() => MapOp(UnaryOp.Log);
 
@@ -140,7 +144,13 @@ public sealed partial class Tensor
         {
             EnsureGrad();
             Backend.Current.MapBackward(op, Data, result.Data, result.Grad!, Grad!);
-        }, op == UnaryOp.Relu ? ReluDescription : null);
+        }, op switch
+        {
+            UnaryOp.Relu => ReluDescription,
+            UnaryOp.Sigmoid => SigmoidDescription,
+            UnaryOp.Tanh => TanhDescription,
+            _ => null,
+        });
     }
 
     /// <summary>Elementwise clamp; gradient flows only where the input was strictly inside the range.</summary>

@@ -424,6 +424,17 @@ net+search, `--search-eval --depth 3 --topk 5 --topk2 2`), a 50-game read:
   artifact (like NoisyNets / F6 distillation); **never merged** — the 229-dim observation would desync the live
   89-dim browser net (`wwwroot/models/suika-net.ckpt`).
 
+### Any recorded network on the card (M77)
+
+| Optimization | Measured on an RTX 3060 Laptop |
+|---|---|
+| **NVIDIA's cuBLAS and cuDNN as an option** (`DeviceTrainingOptions.Libraries`), on the memory and stream of ILGPU. They use the tensor cores, which kernels of ours cannot reach | note network 642 → **419 ms** per step (PyTorch 403), U-Net 159 → **94 ms** |
+| **Half precision as an option** (`HalfPrecision`): the results of layers in 16 bits, with scaling of the loss | memory 3,716 → **1,895 MB**; time 648 → 601 ms, and with the libraries 427 → **373 ms** (PyTorch 319) |
+| **Sums of columns in two steps** (`SumColumns`), as those of rows already were | the bias gradient of `WidthLinear` took longer than any of its products |
+
+What did **not** help: cuDNN for depthwise layers. Ours are as fast or faster, and stay. They are now the largest part of the note
+network's step with the libraries on, so they are the next thing to look at. Details: `prd/UNET_GRAPH_PRD.md` §10.
+
 ## Planned
 
 | # | Optimization | Milestone | Why / expected |

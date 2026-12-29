@@ -2,6 +2,8 @@ using ILGPU;
 using ILGPU.Algorithms;
 using ILGPU.Runtime;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using D = ILGPU.Stride1D.Dense;
+using Half = ILGPU.Half;
 using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
@@ -12,7 +14,59 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 public sealed partial class IlgpuBackend
 {
     /// <summary>
-    /// Where the numbers of one matrix product are. The kernel asks for each element of a and b, so an image can be read as
+    /// How a number lies in memory. Kernels calculate with 32 bits, and take this as a type argument for the results of layers and
+    /// their gradients, so that there is one set of kernels, compiled for each kind that is used.
+    /// </summary>
+    internal interface INumber<T>
+    {
+        float Value { get; }
+        T Of(float value);
+    }
+
+    /// <summary>32 bits.</summary>
+    internal readonly struct Full(float value) : INumber<Full>
+    {
+        private readonly float _value = value;
+        public float Value => _value;
+        public Full Of(float value) => new(value);
+    }
+
+    /// <summary>16 bits: three to four digits, and nothing above 65,504.</summary>
+    internal readonly struct Small(Half value) : INumber<Small>
+    {
+        private readonly Half _value = value;
+        public float Value => _value;
+        public Small Of(float value) => new((Half)value);
+    }
+
+    /// <summary>
+    /// The same on ILGPU's CPU accelerator. A card rounds to the nearest of these numbers, but there the conversion cuts off, and
+    /// errors that all point the same way do not cancel in a long sum. So it gets a number that has nothing to cut off.
+    /// </summary>
+    internal readonly struct SmallOnCpu(Half value) : INumber<SmallOnCpu>
+    {
+        private readonly Half _value = value;
+        public float Value => _value;
+
+        public SmallOnCpu Of(float value)
+        {
+            // Below 2^-14 the 16-bit numbers lie 2^-24 apart, as do 32-bit ones near 0.75. Above it they have 11 digits, 13 fewer than 24.
+            if (XMath.Abs(value) < 6.1035156e-5f) return new((Half)(value + 0.75f - 0.75f));
+            float wide = value * 8193f;
+            return new((Half)(wide - (wide - value)));
+        }
+    }
+
+    internal static ArrayView1D<Full, D> Plain(V view) => view.Cast<float, Full>();
+
+    internal void Convert<TFrom, T>(ArrayView1D<TFrom, D> from, ArrayView1D<T, D> to) where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
+        => Kernel(("Convert", typeof(TFrom), typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<TFrom, D>, ArrayView1D<T, D>>(Convert_Kernel<TFrom, T>), "Convert")((int)to.Length, from, to);
+
+    private static void Convert_Kernel<TFrom, T>(Index1D i, ArrayView1D<TFrom, D> from, ArrayView1D<T, D> to) where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
+        => to[i] = default(T).Of(from[i].Value);
+
+    /// <summary>
+    /// Where the numbers of one matrix product are. The kernel asks for the place of each element of a and b, below 0 for a zero, so an image can be read as
     /// the matrix that a convolution makes of it, without writing that matrix (im2col) to memory first.
     /// A product has parts, which are calculated side by side.
     /// </summary>
@@ -21,8 +75,8 @@ public sealed partial class IlgpuBackend
         int Rows { get; }
         int Cols { get; }
         int Reduction(int part);
-        float A(V a, int part, int row, int k);
-        float B(V b, int part, int k, int col);
+        int A(int part, int row, int k);
+        int B(int part, int k, int col);
         /// <summary>Added to a row (the bias of a convolution).</summary>
         float Start(V bias, int row);
         /// <summary>Where the outcome goes, or below 0 for nowhere.</summary>
@@ -36,8 +90,8 @@ public sealed partial class IlgpuBackend
         public int Rows { get; } = rows;
         public int Cols { get; } = cols;
         public int Reduction(int part) => _pieces == 1 ? _red : XMath.Min(_chunk, _red - part % _pieces * _chunk);
-        public float A(V a, int part, int row, int k) => a[part / _pieces * _aImage + row * _aRow + (part % _pieces * _chunk + k) * _aCol];
-        public float B(V b, int part, int k, int col) => b[part / _pieces * _bImage + (part % _pieces * _chunk + k) * _bRow + col * _bCol];
+        public int A(int part, int row, int k) => part / _pieces * _aImage + row * _aRow + (part % _pieces * _chunk + k) * _aCol;
+        public int B(int part, int k, int col) => part / _pieces * _bImage + (part % _pieces * _chunk + k) * _bRow + col * _bCol;
         public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
         public int Target(int part, int row, int col) => part * _partSize + row * Cols + col;
     }
@@ -50,24 +104,25 @@ public sealed partial class IlgpuBackend
         public int OutPixels => OutH * OutW;
         public int Taps => InC * KH * KW;
 
-        /// <summary>What weight <paramref name="tap"/> sees for one pixel of the output: 0 outside the image.</summary>
-        public float Seen(V x, int image, int tap, int pixel)
+        /// <summary>What weight <paramref name="tap"/> sees for one pixel of the output: below 0 outside the image.</summary>
+        public int Seen(int image, int tap, int pixel)
         {
             int h = pixel / OutW * SH - PH + tap / KW % KH * DH, w = pixel % OutW * SW - PW + tap % KW * DW;
-            return h >= 0 && h < InH && w >= 0 && w < InW ? x[((image * InC + tap / (KH * KW)) * InH + h) * InW + w] : 0f;
+            return h >= 0 && h < InH && w >= 0 && w < InW ? ((image * InC + tap / (KH * KW)) * InH + h) * InW + w : -1;
         }
     }
 
     /// <summary>y[channel, pixel] = Σ weight[tap, channel] · seen(tap, pixel) + bias. A part is an image.</summary>
-    internal readonly struct ConvForwardLayout(ConvGeometry g) : IProductLayout
+    internal readonly struct ConvForwardLayout(ConvGeometry g, bool bias = true) : IProductLayout
     {
         private readonly ConvGeometry _g = g;
+        private readonly int _bias = bias ? 1 : 0;
         public int Rows => _g.OutC;
         public int Cols => _g.OutPixels;
         public int Reduction(int part) => _g.Taps;
-        public float A(V weight, int part, int row, int k) => weight[k * _g.OutC + row];
-        public float B(V x, int part, int k, int col) => _g.Seen(x, part, k, col);
-        public float Start(V bias, int row) => bias[row];
+        public int A(int part, int row, int k) => k * _g.OutC + row;
+        public int B(int part, int k, int col) => _g.Seen(part, k, col);
+        public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
         public int Target(int part, int row, int col) => (part * _g.OutC + row) * _g.OutPixels + col;
     }
 
@@ -79,8 +134,8 @@ public sealed partial class IlgpuBackend
         public int Rows => _g.Taps;
         public int Cols => _g.OutC;
         public int Reduction(int part) => XMath.Min(_chunk, _g.OutPixels - part % _pieces * _chunk);
-        public float A(V x, int part, int row, int k) => _g.Seen(x, part / _pieces, row, part % _pieces * _chunk + k);
-        public float B(V dy, int part, int k, int col) => dy[(part / _pieces * _g.OutC + col) * _g.OutPixels + part % _pieces * _chunk + k];
+        public int A(int part, int row, int k) => _g.Seen(part / _pieces, row, part % _pieces * _chunk + k);
+        public int B(int part, int k, int col) => (part / _pieces * _g.OutC + col) * _g.OutPixels + part % _pieces * _chunk + k;
         public float Start(V bias, int row) => 0f;
         public int Target(int part, int row, int col) => (part * _g.Taps + row) * _g.OutC + col;
     }
@@ -88,10 +143,12 @@ public sealed partial class IlgpuBackend
     /// <summary>
     /// dx[channel, pixel] = Σ over the outputs that saw the pixel. With a stride, a pixel is seen by only some of the
     /// weights, and by which depends on its place within the stride: each such place is a part, and only its weights are summed.
+    /// With a bias it is a transposed convolution.
     /// </summary>
-    internal readonly struct ConvInputLayout(ConvGeometry g) : IProductLayout
+    internal readonly struct ConvInputLayout(ConvGeometry g, bool bias = false) : IProductLayout
     {
         private readonly ConvGeometry _g = g;
+        private readonly int _bias = bias ? 1 : 0;
         private readonly int _tapsH = (g.KH + g.SH - 1) / g.SH, _tapsW = (g.KW + g.SW - 1) / g.SW, _cellsH = (g.InH + g.SH - 1) / g.SH, _cellsW = (g.InW + g.SW - 1) / g.SW;
         public int Rows => _g.InC;
         public int Cols => _cellsH * _cellsW;
@@ -101,22 +158,22 @@ public sealed partial class IlgpuBackend
         private int TapH(int part, int k) => (PlaceH(part) + _g.PH) % _g.SH + k / _tapsW % _tapsH * _g.SH;
         private int TapW(int part, int k) => (PlaceW(part) + _g.PW) % _g.SW + k % _tapsW * _g.SW;
 
-        public float A(V weight, int part, int row, int k)
+        public int A(int part, int row, int k)
         {
             int h = TapH(part, k), w = TapW(part, k);
-            return h < _g.KH && w < _g.KW ? weight[((row * _g.KH + h) * _g.KW + w) * _g.OutC + k / (_tapsH * _tapsW)] : 0f;
+            return h < _g.KH && w < _g.KW ? ((row * _g.KH + h) * _g.KW + w) * _g.OutC + k / (_tapsH * _tapsW) : -1;
         }
 
-        public float B(V dy, int part, int k, int col)
+        public int B(int part, int k, int col)
         {
             int h = col / _cellsW * _g.SH + PlaceH(part) + _g.PH - TapH(part, k) * _g.DH, w = col % _cellsW * _g.SW + PlaceW(part) + _g.PW - TapW(part, k) * _g.DW;
-            if (h < 0 || w < 0) return 0f;
+            if (h < 0 || w < 0) return -1;
             h /= _g.SH;
             w /= _g.SW;
-            return h < _g.OutH && w < _g.OutW ? dy[((part / (_g.SH * _g.SW) * _g.OutC + k / (_tapsH * _tapsW)) * _g.OutH + h) * _g.OutW + w] : 0f;
+            return h < _g.OutH && w < _g.OutW ? ((part / (_g.SH * _g.SW) * _g.OutC + k / (_tapsH * _tapsW)) * _g.OutH + h) * _g.OutW + w : -1;
         }
 
-        public float Start(V bias, int row) => 0f;
+        public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
 
         public int Target(int part, int row, int col)
         {
@@ -135,10 +192,42 @@ public sealed partial class IlgpuBackend
     private readonly Dictionary<object, Delegate> _graphKernels = [];
 
     // ILGPU.Algorithms gives the kernels exp and log, which CUDA has not by itself.
-    internal static Context CreateContext() => Context.Create(builder => builder.Default().EnableAlgorithms());
-
-    private T Kernel<T>(object key, Func<Accelerator, T> load) where T : Delegate
+    internal static Context CreateContext(bool profile = false) => Context.Create(builder =>
     {
+        builder.Default().EnableAlgorithms();
+        if (profile) builder.Profiling();
+    });
+
+    /// <summary>A mark on the device in front of every launch: a kernel took the time from its mark to the next. Null without profiling.</summary>
+    private readonly List<(string Kernel, ProfilingMarker At)>? _profile;
+
+    internal const string BetweenKernels = "(loss out, batch in)";
+
+    internal void Mark(string kernel) => _profile?.Add((kernel, _accelerator.DefaultStream.AddProfilingMarker()));
+
+    /// <summary>
+    /// What the kernels took since the last call, the longest first. It counts those of a <see cref="DeviceGraphTrainer"/>, and
+    /// waits for the device. Reading a loss and uploading a batch have a line of their own, in which the device also waits for
+    /// whatever the host does between two steps.
+    /// </summary>
+    public IReadOnlyList<(string Kernel, int Launches, double Milliseconds)> TakeProfile()
+    {
+        if (_profile is null) throw new InvalidOperationException("This backend was made without profiling.");
+        lock (_lock)
+        {
+            if (_profile.Count == 0) return [];
+            Mark("");
+            var spans = _profile.Zip(_profile.Skip(1), (a, b) => (a.Kernel, Time: (b.At - a.At).TotalMilliseconds))
+                .GroupBy(s => s.Kernel).Select(g => (g.Key, g.Count(), g.Sum(s => s.Time))).OrderByDescending(s => s.Item3).ToArray();
+            foreach (var (_, at) in _profile) at.Dispose();
+            _profile.Clear();
+            return spans;
+        }
+    }
+
+    private T Kernel<T>(object key, Func<Accelerator, T> load, string? label = null) where T : Delegate
+    {
+        if (_profile is not null) Mark(label ?? key.ToString()!);
         if (!_graphKernels.TryGetValue(key, out var kernel)) _graphKernels[key] = kernel = load(_accelerator);
         return (T)kernel;
     }
@@ -147,9 +236,10 @@ public sealed partial class IlgpuBackend
     /// All parts of a product at once. Every thread makes 4x4 results; a group is made as high as the matrix allows up
     /// to 80 rows, because a group that sticks out calculates for nothing.
     /// </summary>
-    internal void Product<TLayout>(V a, V b, V bias, V c, TLayout layout, int parts) where TLayout : unmanaged, IProductLayout
+    internal void Product<TA, TB, TC, TLayout>(ArrayView1D<TA, D> a, ArrayView1D<TB, D> b, V bias, ArrayView1D<TC, D> c, TLayout layout, int parts)
+        where TA : unmanaged, INumber<TA> where TB : unmanaged, INumber<TB> where TC : unmanaged, INumber<TC> where TLayout : unmanaged, IProductLayout
     {
-        var kernel = Kernel(typeof(TLayout), acc => acc.LoadStreamKernel<V, V, V, V, TLayout, Index2D>(Product_Kernel<TLayout>));
+        var kernel = Kernel((typeof(TLayout), typeof(TA), typeof(TB), typeof(TC)), acc => acc.LoadStreamKernel<ArrayView1D<TA, D>, ArrayView1D<TB, D>, V, ArrayView1D<TC, D>, TLayout, Index2D>(Product_Kernel<TA, TB, TC, TLayout>), _profile is null ? null : $"{typeof(TLayout).Name} {layout.Rows}x{layout.Cols}, {parts} parts");
         int high = Math.Min(ProductRows / ProductTile, (layout.Rows + ProductTile - 1) / ProductTile), wide = Math.Min(ProductCols / ProductTile, (layout.Cols + ProductTile - 1) / ProductTile);
         while (high * wide > _accelerator.MaxNumThreadsPerGroup)
             if (high > wide) high--; else wide--;
@@ -157,7 +247,10 @@ public sealed partial class IlgpuBackend
         kernel(new KernelConfig(grid, new Index3D(wide, high, 1)), a, b, bias, c, layout, new Index2D(wide, high));
     }
 
-    private static void Product_Kernel<TLayout>(V a, V b, V bias, V c, TLayout layout, Index2D edge) where TLayout : unmanaged, IProductLayout
+    private static float Read<T>(ArrayView1D<T, D> view, int at) where T : unmanaged, INumber<T> => at >= 0 ? view[at].Value : 0f;
+
+    private static void Product_Kernel<TA, TB, TC, TLayout>(ArrayView1D<TA, D> a, ArrayView1D<TB, D> b, V bias, ArrayView1D<TC, D> c, TLayout layout, Index2D edge)
+        where TA : unmanaged, INumber<TA> where TB : unmanaged, INumber<TB> where TC : unmanaged, INumber<TC> where TLayout : unmanaged, IProductLayout
     {
         var As = SharedMemory.Allocate<float>(ProductRows * ProductDepth);
         var Bs = SharedMemory.Allocate<float>(ProductDepth * ProductCols);
@@ -171,12 +264,12 @@ public sealed partial class IlgpuBackend
             for (int i = id; i < blockRows * ProductDepth; i += threads)
             {
                 int row = rowAt + i / ProductDepth, k = from + i % ProductDepth;
-                As[i] = row < layout.Rows && k < red ? layout.A(a, part, row, k) : 0f;
+                As[i] = row < layout.Rows && k < red ? Read(a, layout.A(part, row, k)) : 0f;
             }
             for (int i = id; i < ProductDepth * blockCols; i += threads)
             {
                 int k = from + i / blockCols, col = colAt + i % blockCols;
-                Bs[i] = k < red && col < layout.Cols ? layout.B(b, part, k, col) : 0f;
+                Bs[i] = k < red && col < layout.Cols ? Read(b, layout.B(part, k, col)) : 0f;
             }
             Group.Barrier();
             for (int k = 0; k < ProductDepth; k++)
@@ -197,7 +290,7 @@ public sealed partial class IlgpuBackend
         StoreRow(c, bias, layout, part, rowAt + am + 3, colAt + bn, c30, c31, c32, c33);
     }
 
-    private static void StoreRow<TLayout>(V c, V bias, TLayout layout, int part, int row, int col, float v0, float v1, float v2, float v3) where TLayout : unmanaged, IProductLayout
+    private static void StoreRow<T, TLayout>(ArrayView1D<T, D> c, V bias, TLayout layout, int part, int row, int col, float v0, float v1, float v2, float v3) where T : unmanaged, INumber<T> where TLayout : unmanaged, IProductLayout
     {
         if (row >= layout.Rows) return;
         float start = layout.Start(bias, row);
@@ -207,45 +300,45 @@ public sealed partial class IlgpuBackend
         StoreOne(c, layout, part, row, col + 3, start + v3);
     }
 
-    private static void StoreOne<TLayout>(V c, TLayout layout, int part, int row, int col, float value) where TLayout : unmanaged, IProductLayout
+    private static void StoreOne<T, TLayout>(ArrayView1D<T, D> c, TLayout layout, int part, int row, int col, float value) where T : unmanaged, INumber<T> where TLayout : unmanaged, IProductLayout
     {
         if (col >= layout.Cols) return;
         int target = layout.Target(part, row, col);
-        if (target >= 0) c[target] = value;
+        if (target >= 0) c[target] = default(T).Of(value);
     }
 
     // ── adding up ──
 
     /// <summary><c>sum[i] = Σ parts[p · sum.Length + i]</c>.</summary>
-    internal void SumParts(V parts, V sum) => Kernel(nameof(SumParts), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(SumParts_Kernel))((int)sum.Length, parts, sum);
+    internal void SumParts<T>(ArrayView1D<T, D> parts, V sum) where T : unmanaged, INumber<T> => Kernel(("SumParts", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V>(SumParts_Kernel<T>), "SumParts")((int)sum.Length, parts, sum);
 
-    private static void SumParts_Kernel(Index1D i, V parts, V sum)
+    private static void SumParts_Kernel<T>(Index1D i, ArrayView1D<T, D> parts, V sum) where T : unmanaged, INumber<T>
     {
         float s = 0f;
-        for (int at = i; at < parts.IntLength; at += sum.IntLength) s += parts[at];
+        for (int at = i; at < parts.IntLength; at += sum.IntLength) s += parts[at].Value;
         sum[i] = s;
     }
 
     /// <summary>What to take of a row before adding it up.</summary>
-    internal enum RowSum { Values, Squares, Products, SquaredDistance }
+    internal enum RowSum { Values, Squares, Products, SquaredDistance, Distance }
 
     /// <summary>
     /// The first step of adding up: <paramref name="height"/> threads share a block of width · height numbers (an image
     /// of one channel), and each takes every height-th of them. So neighbours read neighbouring numbers, which a card
-    /// fetches at once; a thread with a row of its own takes many times as long. They add x, x², x·y, or
-    /// (x − y[channel])². In two steps, a sum of many millions stays exact enough in 32 bits.
+    /// fetches at once; a thread with a row of its own takes many times as long. They add x, x², x·y,
+    /// (x − mean[channel])² or x − mean[channel]; what is not used may be any view. In two steps, a sum of many millions stays exact enough in 32 bits.
     /// </summary>
-    internal void SumRows(V x, V y, V rows, int width, int height, RowSum what, int channels = 1)
-        => Kernel(nameof(SumRows), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, int, int, Index2D>(SumRows_Kernel))((int)rows.Length, x, y, rows, width, (int)what, new Index2D(channels, height));
+    internal void SumRows<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> y, V mean, V rows, int width, int height, RowSum what, int channels = 1) where T : unmanaged, INumber<T>
+        => Kernel(("SumRows", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, V, V, int, int, Index2D>(SumRows_Kernel<T>), "SumRows")((int)rows.Length, x, y, mean, rows, width, (int)what, new Index2D(channels, height));
 
-    private static void SumRows_Kernel(Index1D row, V x, V y, V rows, int width, int what, Index2D sizes)
+    private static void SumRows_Kernel<T>(Index1D row, ArrayView1D<T, D> x, ArrayView1D<T, D> y, V means, V rows, int width, int what, Index2D sizes) where T : unmanaged, INumber<T>
     {
         int block = row / sizes.Y, from = block * sizes.Y * width + row % sizes.Y, to = XMath.Min((block + 1) * sizes.Y * width, x.IntLength);
-        float s = 0f, mean = what == (int)RowSum.SquaredDistance ? y[block % sizes.X] : 0f;
+        float s = 0f, mean = what >= (int)RowSum.SquaredDistance ? means[block % sizes.X] : 0f;
         for (int i = from; i < to; i += sizes.Y)
         {
-            float v = x[i];
-            s += what == (int)RowSum.Values ? v : what == (int)RowSum.Squares ? v * v : what == (int)RowSum.Products ? v * y[i] : (v - mean) * (v - mean);
+            float v = x[i].Value;
+            s += what == (int)RowSum.Values ? v : what == (int)RowSum.Squares ? v * v : what == (int)RowSum.Products ? v * y[i].Value : what == (int)RowSum.Distance ? v - mean : (v - mean) * (v - mean);
         }
         rows[row] = s;
     }
@@ -264,10 +357,10 @@ public sealed partial class IlgpuBackend
 
     // ── depthwise convolution ──
 
-    internal void DepthwiseForward(V x, V weight, V bias, V y, ConvGeometry g)
-        => Kernel(nameof(DepthwiseForward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, ConvGeometry>(DepthwiseForward_Kernel))((int)y.Length, x, weight, bias, y, g);
+    internal void DepthwiseForward<T>(ArrayView1D<T, D> x, V weight, V bias, ArrayView1D<T, D> y, ConvGeometry g) where T : unmanaged, INumber<T>
+        => Kernel(("DepthwiseForward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, V, ArrayView1D<T, D>, ConvGeometry>(DepthwiseForward_Kernel<T>), "DepthwiseForward")((int)y.Length, x, weight, bias, y, g);
 
-    private static void DepthwiseForward_Kernel(Index1D i, V x, V weight, V bias, V y, ConvGeometry g)
+    private static void DepthwiseForward_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V weight, V bias, ArrayView1D<T, D> y, ConvGeometry g) where T : unmanaged, INumber<T>
     {
         int pixel = i % g.OutPixels, at = i / g.OutPixels, channel = at % g.InC, h0 = pixel / g.OutW * g.SH - g.PH, w0 = pixel % g.OutW * g.SW - g.PW;
         float s = 0f;
@@ -278,20 +371,20 @@ public sealed partial class IlgpuBackend
             for (int kw = 0; kw < g.KW; kw++)
             {
                 int w = w0 + kw * g.DW;
-                if (w >= 0 && w < g.InW) s += x[(at * g.InH + h) * g.InW + w] * weight[(channel * g.KH + kh) * g.KW + kw];
+                if (w >= 0 && w < g.InW) s += x[(at * g.InH + h) * g.InW + w].Value * weight[(channel * g.KH + kh) * g.KW + kw];
             }
         }
-        y[i] = s + bias[channel];
+        y[i] = default(T).Of(s + bias[channel]);
     }
 
-    internal void DepthwiseInput(V dy, V weight, V dx, ConvGeometry g)
+    internal void DepthwiseInput<T>(ArrayView1D<T, D> dy, V weight, ArrayView1D<T, D> dx, ConvGeometry g) where T : unmanaged, INumber<T>
     {
         // Without a stride no thread has to find out whether an output saw its pixel, which costs more than the sum itself.
-        if (g.SH == 1 && g.SW == 1) Kernel("DepthwiseInputDense", acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseInputDense_Kernel))((int)dx.Length, dy, weight, dx, g);
-        else Kernel(nameof(DepthwiseInput), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseInput_Kernel))((int)dx.Length, dy, weight, dx, g);
+        if (g.SH == 1 && g.SW == 1) Kernel(("DepthwiseInputDense", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, ArrayView1D<T, D>, ConvGeometry>(DepthwiseInputDense_Kernel<T>), "DepthwiseInputDense")((int)dx.Length, dy, weight, dx, g);
+        else Kernel(("DepthwiseInput", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, ArrayView1D<T, D>, ConvGeometry>(DepthwiseInput_Kernel<T>), "DepthwiseInput")((int)dx.Length, dy, weight, dx, g);
     }
 
-    private static void DepthwiseInputDense_Kernel(Index1D i, V dy, V weight, V dx, ConvGeometry g)
+    private static void DepthwiseInputDense_Kernel<T>(Index1D i, ArrayView1D<T, D> dy, V weight, ArrayView1D<T, D> dx, ConvGeometry g) where T : unmanaged, INumber<T>
     {
         int pixel = i % g.InPixels, at = i / g.InPixels, channel = at % g.InC, h0 = pixel / g.InW + g.PH, w0 = pixel % g.InW + g.PW;
         float s = 0f;
@@ -302,13 +395,13 @@ public sealed partial class IlgpuBackend
             for (int kw = 0; kw < g.KW; kw++)
             {
                 int w = w0 - kw * g.DW;
-                if (w >= 0 && w < g.OutW) s += dy[(at * g.OutH + h) * g.OutW + w] * weight[(channel * g.KH + kh) * g.KW + kw];
+                if (w >= 0 && w < g.OutW) s += dy[(at * g.OutH + h) * g.OutW + w].Value * weight[(channel * g.KH + kh) * g.KW + kw];
             }
         }
-        dx[i] = s;
+        dx[i] = default(T).Of(s);
     }
 
-    private static void DepthwiseInput_Kernel(Index1D i, V dy, V weight, V dx, ConvGeometry g)
+    private static void DepthwiseInput_Kernel<T>(Index1D i, ArrayView1D<T, D> dy, V weight, ArrayView1D<T, D> dx, ConvGeometry g) where T : unmanaged, INumber<T>
     {
         int pixel = i % g.InPixels, at = i / g.InPixels, channel = at % g.InC, h0 = pixel / g.InW + g.PH, w0 = pixel % g.InW + g.PW;
         float s = 0f;
@@ -319,17 +412,17 @@ public sealed partial class IlgpuBackend
             for (int kw = 0; kw < g.KW; kw++)
             {
                 int w = w0 - kw * g.DW;
-                if (w >= 0 && w % g.SW == 0 && w / g.SW < g.OutW) s += dy[(at * g.OutH + h / g.SH) * g.OutW + w / g.SW] * weight[(channel * g.KH + kh) * g.KW + kw];
+                if (w >= 0 && w % g.SW == 0 && w / g.SW < g.OutW) s += dy[(at * g.OutH + h / g.SH) * g.OutW + w / g.SW].Value * weight[(channel * g.KH + kh) * g.KW + kw];
             }
         }
-        dx[i] = s;
+        dx[i] = default(T).Of(s);
     }
 
     /// <summary>The gradient of the weights for each row of each image: <c>parts[image · outH + row][channel, tap]</c>, for <see cref="SumParts"/>.</summary>
-    internal void DepthwiseWeight(V x, V dy, V parts, ConvGeometry g)
-        => Kernel(nameof(DepthwiseWeight), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, ConvGeometry>(DepthwiseWeight_Kernel))((int)parts.Length, x, dy, parts, g);
+    internal void DepthwiseWeight<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> dy, V parts, ConvGeometry g) where T : unmanaged, INumber<T>
+        => Kernel(("DepthwiseWeight", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, V, ConvGeometry>(DepthwiseWeight_Kernel<T>), "DepthwiseWeight")((int)parts.Length, x, dy, parts, g);
 
-    private static void DepthwiseWeight_Kernel(Index1D i, V x, V dy, V parts, ConvGeometry g)
+    private static void DepthwiseWeight_Kernel<T>(Index1D i, ArrayView1D<T, D> x, ArrayView1D<T, D> dy, V parts, ConvGeometry g) where T : unmanaged, INumber<T>
     {
         int taps = g.KH * g.KW, all = g.InC * taps, row = i / all, at = row / g.OutH * g.InC + i % all / taps, tap = i % all % taps;
         int outRow = row % g.OutH, h = outRow * g.SH - g.PH + tap / g.KW * g.DH, shift = tap % g.KW * g.DW - g.PW;
@@ -338,7 +431,7 @@ public sealed partial class IlgpuBackend
             for (int w = 0; w < g.OutW; w++)
             {
                 int from = w * g.SW + shift;
-                if (from >= 0 && from < g.InW) s += x[(at * g.InH + h) * g.InW + from] * dy[(at * g.OutH + outRow) * g.OutW + w];
+                if (from >= 0 && from < g.InW) s += x[(at * g.InH + h) * g.InW + from].Value * dy[(at * g.OutH + outRow) * g.OutW + w].Value;
             }
         parts[i] = s;
     }
@@ -356,71 +449,160 @@ public sealed partial class IlgpuBackend
     }
 
     /// <summary>x̂ = (x − mean) / √(variance + ε).</summary>
-    internal void Normalize(V x, V mean, V variance, V normalized, int pixels, float eps)
-        => Kernel(nameof(Normalize), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, int, float>(Normalize_Kernel))((int)x.Length, x, mean, variance, normalized, pixels, eps);
+    internal void Normalize<T>(ArrayView1D<T, D> x, V mean, V variance, ArrayView1D<T, D> normalized, int pixels, float eps) where T : unmanaged, INumber<T>
+        => Kernel(("Normalize", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, V, ArrayView1D<T, D>, int, float>(Normalize_Kernel<T>), "Normalize")((int)x.Length, x, mean, variance, normalized, pixels, eps);
 
-    private static void Normalize_Kernel(Index1D i, V x, V mean, V variance, V normalized, int pixels, float eps)
+    private static void Normalize_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V mean, V variance, ArrayView1D<T, D> normalized, int pixels, float eps) where T : unmanaged, INumber<T>
     {
         int c = i / pixels % mean.IntLength;
-        normalized[i] = (x[i] - mean[c]) / XMath.Sqrt(variance[c] + eps);
+        normalized[i] = default(T).Of((x[i].Value - mean[c]) / XMath.Sqrt(variance[c] + eps));
     }
 
     /// <summary><c>y = gamma · x + beta</c> per channel.</summary>
-    internal void ScaleShift(V x, V gamma, V beta, V y, int pixels)
-        => Kernel(nameof(ScaleShift), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, int>(ScaleShift_Kernel))((int)x.Length, x, gamma, beta, y, pixels);
+    internal void ScaleShift<T>(ArrayView1D<T, D> x, V gamma, V beta, ArrayView1D<T, D> y, int pixels) where T : unmanaged, INumber<T>
+        => Kernel(("ScaleShift", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, V, ArrayView1D<T, D>, int>(ScaleShift_Kernel<T>), "ScaleShift")((int)x.Length, x, gamma, beta, y, pixels);
 
-    private static void ScaleShift_Kernel(Index1D i, V x, V gamma, V beta, V y, int pixels)
+    private static void ScaleShift_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V gamma, V beta, ArrayView1D<T, D> y, int pixels) where T : unmanaged, INumber<T>
     {
         int c = i / pixels % gamma.IntLength;
-        y[i] = x[i] * gamma[c] + beta[c];
+        y[i] = default(T).Of(x[i].Value * gamma[c] + beta[c]);
     }
 
     /// <summary>The gradient of the input, in place of the gradient of the output. <paramref name="dGamma"/> and <paramref name="dBeta"/> are the sums over all of a channel.</summary>
-    internal void NormBackward(V d, V normalized, V gamma, V variance, V dGamma, V dBeta, int pixels, float eps, float count)
-        => Kernel(nameof(NormBackward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V, V, int, float, float>(NormBackward_Kernel))((int)d.Length, d, normalized, gamma, variance, dGamma, dBeta, pixels, eps, count);
+    internal void NormBackward<T>(ArrayView1D<T, D> d, ArrayView1D<T, D> normalized, V gamma, V variance, V dGamma, V dBeta, int pixels, float eps, float count) where T : unmanaged, INumber<T>
+        => Kernel(("NormBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, V, V, V, V, int, float, float>(NormBackward_Kernel<T>), "NormBackward")((int)d.Length, d, normalized, gamma, variance, dGamma, dBeta, pixels, eps, count);
 
-    private static void NormBackward_Kernel(Index1D i, V d, V normalized, V gamma, V variance, V dGamma, V dBeta, int pixels, float eps, float count)
+    private static void NormBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, ArrayView1D<T, D> normalized, V gamma, V variance, V dGamma, V dBeta, int pixels, float eps, float count) where T : unmanaged, INumber<T>
     {
         int c = i / pixels % gamma.IntLength;
-        d[i] = gamma[c] / XMath.Sqrt(variance[c] + eps) * (d[i] - dBeta[c] / count - dGamma[c] / count * normalized[i]);
+        d[i] = default(T).Of(gamma[c] / XMath.Sqrt(variance[c] + eps) * (d[i].Value - dBeta[c] / count - dGamma[c] / count * normalized[i].Value));
+    }
+
+    // ── group normalization ──
+
+    /// <summary>The first number of every group.</summary>
+    internal void FirstOf<T>(ArrayView1D<T, D> x, V first, int size) where T : unmanaged, INumber<T>
+        => Kernel(("FirstOf", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int>(FirstOf_Kernel<T>), "FirstOf")((int)first.Length, x, first, size);
+
+    private static void FirstOf_Kernel<T>(Index1D g, ArrayView1D<T, D> x, V first, int size) where T : unmanaged, INumber<T> => first[g] = x[g * size].Value;
+
+    /// <summary>Every channel times its own number, in place.</summary>
+    internal void ScaleChannels<T>(ArrayView1D<T, D> d, V gamma, int pixels) where T : unmanaged, INumber<T> => Kernel(("ScaleChannels", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int>(ScaleChannels_Kernel<T>), "ScaleChannels")((int)d.Length, d, gamma, pixels);
+    private static void ScaleChannels_Kernel<T>(Index1D i, ArrayView1D<T, D> d, V gamma, int pixels) where T : unmanaged, INumber<T> => d[i] = default(T).Of(d[i].Value * (gamma[i / pixels % gamma.IntLength]));
+
+    /// <summary>The gradient of the input, in place of that of the normalized numbers. <paramref name="mean"/> and <paramref name="slope"/> are per example and group.</summary>
+    internal void GroupBackward<T>(ArrayView1D<T, D> d, ArrayView1D<T, D> normalized, V variance, V mean, V slope, int size, float eps) where T : unmanaged, INumber<T>
+        => Kernel(("GroupBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, V, V, V, int, float>(GroupBackward_Kernel<T>), "GroupBackward")((int)d.Length, d, normalized, variance, mean, slope, size, eps);
+
+    private static void GroupBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, ArrayView1D<T, D> normalized, V variance, V mean, V slope, int size, float eps) where T : unmanaged, INumber<T>
+    {
+        int g = i / size;
+        d[i] = default(T).Of((d[i].Value - mean[g] - slope[g] * normalized[i].Value) / XMath.Sqrt(variance[g] + eps));
     }
 
     // ── one number at a time ──
 
-    internal void AddTo(V a, V b, V sum) => Kernel(nameof(AddTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V>(AddTo_Kernel))((int)sum.Length, a, b, sum);
-    private static void AddTo_Kernel(Index1D i, V a, V b, V sum) => sum[i] = a[i] + b[i];
+    internal void AddTo<T>(ArrayView1D<T, D> a, ArrayView1D<T, D> b, ArrayView1D<T, D> sum) where T : unmanaged, INumber<T> => Kernel(("AddTo", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, ArrayView1D<T, D>>(AddTo_Kernel<T>), "AddTo")((int)sum.Length, a, b, sum);
+    private static void AddTo_Kernel<T>(Index1D i, ArrayView1D<T, D> a, ArrayView1D<T, D> b, ArrayView1D<T, D> sum) where T : unmanaged, INumber<T> => sum[i] = default(T).Of(a[i].Value + b[i].Value);
 
-    internal void ReluTo(V x, V y) => Kernel(nameof(ReluTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(ReluTo_Kernel))((int)x.Length, x, y);
-    private static void ReluTo_Kernel(Index1D i, V x, V y) => y[i] = x[i] > 0f ? x[i] : 0f;
+    /// <summary><c>a += b</c>.</summary>
+    internal void AddInto<T>(ArrayView1D<T, D> a, ArrayView1D<T, D> b) where T : unmanaged, INumber<T> => Kernel(("AddInto", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(AddInto_Kernel<T>), "AddInto")((int)a.Length, a, b);
+    private static void AddInto_Kernel<T>(Index1D i, ArrayView1D<T, D> a, ArrayView1D<T, D> b) where T : unmanaged, INumber<T> => a[i] = default(T).Of(a[i].Value + b[i].Value);
+
+    /// <summary>In place, from the result of the ReLU.</summary>
+    internal void ReluBackward<T>(ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("ReluBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(ReluBackward_Kernel<T>), "ReluBackward")((int)d.Length, d, y);
+    private static void ReluBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T>
+    {
+        if (y[i].Value <= 0f) d[i] = default(T).Of(0f);
+    }
+
+    internal void ReluTo<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("ReluTo", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(ReluTo_Kernel<T>), "ReluTo")((int)x.Length, x, y);
+    private static void ReluTo_Kernel<T>(Index1D i, ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => y[i] = default(T).Of(x[i].Value > 0f ? x[i].Value : 0f);
+
+    internal void MulTo<T>(ArrayView1D<T, D> a, ArrayView1D<T, D> b, ArrayView1D<T, D> product) where T : unmanaged, INumber<T> => Kernel(("MulTo", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, ArrayView1D<T, D>>(MulTo_Kernel<T>), "MulTo")((int)product.Length, a, b, product);
+    private static void MulTo_Kernel<T>(Index1D i, ArrayView1D<T, D> a, ArrayView1D<T, D> b, ArrayView1D<T, D> product) where T : unmanaged, INumber<T> => product[i] = default(T).Of(a[i].Value * b[i].Value);
+
+    internal void SigmoidTo<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("SigmoidTo", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(SigmoidTo_Kernel<T>), "SigmoidTo")((int)x.Length, x, y);
+    private static void SigmoidTo_Kernel<T>(Index1D i, ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => y[i] = default(T).Of(1f / (1f + XMath.Exp(-x[i].Value)));
+
+    /// <summary>In place, from the result of the sigmoid.</summary>
+    internal void SigmoidBackward<T>(ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("SigmoidBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(SigmoidBackward_Kernel<T>), "SigmoidBackward")((int)d.Length, d, y);
+    private static void SigmoidBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => d[i] = default(T).Of(d[i].Value * (y[i].Value * (1f - y[i].Value)));
+
+    internal void TanhTo<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("TanhTo", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(TanhTo_Kernel<T>), "TanhTo")((int)x.Length, x, y);
+    private static void TanhTo_Kernel<T>(Index1D i, ArrayView1D<T, D> x, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => y[i] = default(T).Of(XMath.Tanh(x[i].Value));
+
+    /// <summary>In place, from the result of the tangent.</summary>
+    internal void TanhBackward<T>(ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => Kernel(("TanhBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>>(TanhBackward_Kernel<T>), "TanhBackward")((int)d.Length, d, y);
+    private static void TanhBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, ArrayView1D<T, D> y) where T : unmanaged, INumber<T> => d[i] = default(T).Of(d[i].Value * (1f - y[i].Value * y[i].Value));
+
+    /// <summary>
+    /// Copies <paramref name="size"/> numbers of every example. The two sides may lie differently: an example starts every
+    /// <c>Stride</c> numbers, and the block <c>At</c> numbers further.
+    /// </summary>
+    internal void CopyBlocks<T>(ArrayView1D<T, D> from, int fromStride, int fromAt, ArrayView1D<T, D> to, int toStride, int toAt, int size, int examples) where T : unmanaged, INumber<T>
+        => Kernel(("CopyBlocks", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, int, Index2D, Index2D>(CopyBlocks_Kernel<T>), "CopyBlocks")(size * examples, from, to, size, new Index2D(fromStride, fromAt), new Index2D(toStride, toAt));
+
+    private static void CopyBlocks_Kernel<T>(Index1D i, ArrayView1D<T, D> from, ArrayView1D<T, D> to, int size, Index2D source, Index2D target) where T : unmanaged, INumber<T>
+        => to[i / size * target.X + target.Y + i % size] = default(T).Of(from[i / size * source.X + source.Y + i % size].Value);
 
     /// <summary>[C, W] at every row of an image.</summary>
-    internal void AddOffset(V x, V offset, V y, int height, int width)
-        => Kernel(nameof(AddOffset), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, int, int>(AddOffset_Kernel))((int)x.Length, x, offset, y, height, width);
+    internal void AddOffset<T>(ArrayView1D<T, D> x, V offset, ArrayView1D<T, D> y, int height, int width) where T : unmanaged, INumber<T>
+        => Kernel(("AddOffset", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, ArrayView1D<T, D>, int, int>(AddOffset_Kernel<T>), "AddOffset")((int)x.Length, x, offset, y, height, width);
 
-    private static void AddOffset_Kernel(Index1D i, V x, V offset, V y, int height, int width)
-        => y[i] = x[i] + offset[i / (height * width) % (offset.IntLength / width) * width + i % width];
+    private static void AddOffset_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V offset, ArrayView1D<T, D> y, int height, int width) where T : unmanaged, INumber<T>
+        => y[i] = default(T).Of(x[i].Value + offset[i / (height * width) % (offset.IntLength / width) * width + i % width]);
 
-    internal void OffsetBackward(V d, V dOffset, int height, int width)
-        => Kernel(nameof(OffsetBackward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, int, int>(OffsetBackward_Kernel))((int)dOffset.Length, d, dOffset, height, width);
+    internal void OffsetBackward<T>(ArrayView1D<T, D> d, V dOffset, int height, int width) where T : unmanaged, INumber<T>
+        => Kernel(("OffsetBackward", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int, int>(OffsetBackward_Kernel<T>), "OffsetBackward")((int)dOffset.Length, d, dOffset, height, width);
 
-    private static void OffsetBackward_Kernel(Index1D i, V d, V dOffset, int height, int width)
+    private static void OffsetBackward_Kernel<T>(Index1D i, ArrayView1D<T, D> d, V dOffset, int height, int width) where T : unmanaged, INumber<T>
     {
         int channels = dOffset.IntLength / width;
         float s = 0f;
         for (int image = 0; image < d.IntLength / (channels * height * width); image++)
-            for (int h = 0; h < height; h++) s += d[((image * channels + i / width) * height + h) * width + i % width];
+            for (int h = 0; h < height; h++) s += d[((image * channels + i / width) * height + h) * width + i % width].Value;
         dOffset[i] = s;
     }
 
-    /// <summary>The loss of each element, and its gradient divided by the number of elements. Neither overflows, however large the logit.</summary>
-    internal void Bce(V logits, V targets, V weights, V loss, V gradient)
-        => Kernel(nameof(Bce), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V>(Bce_Kernel))((int)logits.Length, logits, targets, weights, loss, gradient);
+    /// <summary>
+    /// The first step of adding up columns: <c>parts[p · width + column]</c> is the sum over the rows of part p. With one step only
+    /// as many threads as there are columns would work, each on a very long sum.
+    /// </summary>
+    internal void SumColumns<T>(ArrayView1D<T, D> x, V parts, int width, int rowsPerPart) where T : unmanaged, INumber<T>
+        => Kernel(("SumColumns", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int, int>(SumColumns_Kernel<T>), "SumColumns")((int)parts.Length, x, parts, width, rowsPerPart);
 
-    private static void Bce_Kernel(Index1D i, V logits, V targets, V weights, V loss, V gradient)
+    private static void SumColumns_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V parts, int width, int rowsPerPart) where T : unmanaged, INumber<T>
     {
-        float x = logits[i], y = targets[i], w = weights[i], e = XMath.Exp(-XMath.Abs(x));
+        int block = width * rowsPerPart, part = i / width, to = XMath.Min((part + 1) * block, x.IntLength);
+        float s = 0f;
+        for (int at = part * block + i % width; at < to; at += width) s += x[at].Value;
+        parts[i] = s;
+    }
+
+    internal void ScaleBy(V x, float factor) => Kernel(nameof(ScaleBy), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, float>(ScaleBy_Kernel))((int)x.Length, x, factor);
+    private static void ScaleBy_Kernel(Index1D i, V x, float factor) => x[i] *= factor;
+
+    /// <summary>The absolute (<paramref name="squared"/> 0) or squared difference of each element, and its gradient times <paramref name="factor"/> and divided by the number of elements.</summary>
+    internal void Difference<T>(ArrayView1D<T, D> x, V targets, V weights, V loss, ArrayView1D<T, D> gradient, int squared, float factor) where T : unmanaged, INumber<T>
+        => Kernel(("Difference", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, V, V, ArrayView1D<T, D>, int, float>(Difference_Kernel<T>), "Difference")((int)x.Length, x, targets, weights, loss, gradient, squared, factor);
+
+    private static void Difference_Kernel<T>(Index1D i, ArrayView1D<T, D> x, V targets, V weights, V loss, ArrayView1D<T, D> gradient, int squared, float factor) where T : unmanaged, INumber<T>
+    {
+        float d = x[i].Value - targets[i], w = weights[i];
+        loss[i] = w * (squared == 1 ? d * d : XMath.Abs(d));
+        gradient[i] = default(T).Of(factor * (w * (squared == 1 ? 2f * d : d > 0f ? 1f : d < 0f ? -1f : 0f) / x.IntLength));
+    }
+
+    /// <summary>The loss of each element, and its gradient times <paramref name="factor"/> and divided by the number of elements. Neither overflows, however large the logit.</summary>
+    internal void Bce<T>(ArrayView1D<T, D> logits, V targets, V weights, V loss, ArrayView1D<T, D> gradient, float factor) where T : unmanaged, INumber<T>
+        => Kernel(("Bce", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, V, V, ArrayView1D<T, D>, float>(Bce_Kernel<T>), "Bce")((int)logits.Length, logits, targets, weights, loss, gradient, factor);
+
+    private static void Bce_Kernel<T>(Index1D i, ArrayView1D<T, D> logits, V targets, V weights, V loss, ArrayView1D<T, D> gradient, float factor) where T : unmanaged, INumber<T>
+    {
+        float x = logits[i].Value, y = targets[i], w = weights[i], e = XMath.Exp(-XMath.Abs(x));
         loss[i] = w * (XMath.Max(x, 0f) - x * y + XMath.Log(1f + e));
-        gradient[i] = w * ((x >= 0f ? 1f / (1f + e) : e / (1f + e)) - y) / logits.IntLength;
+        gradient[i] = default(T).Of(factor * (w * ((x >= 0f ? 1f / (1f + e) : e / (1f + e)) - y) / logits.IntLength));
     }
 
     /// <summary>AdamW over all parameters at once; the gradient is first scaled down to the largest norm, from its squared norm on the card.</summary>

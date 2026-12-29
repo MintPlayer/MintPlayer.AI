@@ -27,7 +27,7 @@ public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor bias) :
 
     public IEnumerable<Tensor> Parameters() => [Weight, Bias];
 
-    protected static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
+    protected internal static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
     {
         var tensor = Tensor.Zeros(shape);
         double bound = 1 / Math.Sqrt(inputs);
@@ -56,6 +56,46 @@ public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshi
     : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), Uniform(rng, inC, outC))
 {
     public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, Bias, Shape.InC, Shape.OutC);
+}
+
+/// <summary>
+/// Enlarges an image (PyTorch's <c>ConvTranspose2d</c>): 2x2 with stride 2, or 4x4 with stride 2 and padding 1, doubles both
+/// sides. Weight [outC·kH·kW, inC]. It starts as in PyTorch, which here counts the outputs instead of the inputs.
+/// </summary>
+public sealed class ConvTranspose2DLayer(ConvTranspose2DShape shape, Xoshiro256StarStar rng) : IModule
+{
+    public ConvTranspose2DShape Shape { get; } = shape;
+    public Tensor Weight { get; } = ConvLayer.Uniform(rng, shape.OutC * shape.KH * shape.KW, shape.OutC * shape.KH * shape.KW, shape.InC);
+    public Tensor Bias { get; } = ConvLayer.Uniform(rng, shape.OutC * shape.KH * shape.KW, shape.OutC);
+
+    public Tensor Forward(Tensor input) => input.ConvTranspose2D(Weight, Bias, Shape);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+}
+
+/// <summary>
+/// Connects all columns of a row with each other, with the same weights for every channel and row (PyTorch's <c>Linear</c> on
+/// the last axis of an image, and it starts like that). Weight [width, outWidth].
+/// </summary>
+public sealed class WidthLinearLayer(int channels, int height, int width, int outWidth, Xoshiro256StarStar rng) : IModule
+{
+    public Tensor Weight { get; } = ConvLayer.Uniform(rng, width, width, outWidth);
+    public Tensor Bias { get; } = ConvLayer.Uniform(rng, width, outWidth);
+
+    public Tensor Forward(Tensor input) => input.WidthLinear(Weight, Bias, channels, height);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+}
+
+/// <summary>
+/// Normalization per example and group of channels (PyTorch's <c>GroupNorm</c>), for batches too small for
+/// <see cref="BatchNorm2D"/>. With one group it takes the whole image together, with as many groups as channels each apart.
+/// </summary>
+public sealed class GroupNorm(int groups, int channels, float eps = 1e-5f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
+    public Tensor Beta { get; } = new(new float[channels], channels) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.GroupNorm(Gamma, Beta, groups, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma, Beta];
 }
 
 /// <summary>

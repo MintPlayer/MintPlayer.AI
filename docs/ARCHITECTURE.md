@@ -525,18 +525,28 @@ total-score objective). Expectimax reintroduces the spawn as an explicit chance 
 *Change it:* tile patterns in `BuildTuples`; learning rate `Alpha`; depth/pruning in `Expectimax2048`; reward
 form in `Env2048.Step`.
 
-### Any recorded network on the card — and a network that hears notes (M76)
+### Any recorded network on the card — hearing notes (M76), splitting music (M77)
 
 A network that is no game trains on the card too. The first one hears notes in music, for Mintbeats; its training, its
 clips and what surrounds it are in MintPlayer.Spark (`libs/music/note-hearing`), which uses the packages of this
 repository. The general parts are here. Background, decisions and measurements:
-[`prd/CONV_GRAPH_TRAINER_PRD.md`](prd/CONV_GRAPH_TRAINER_PRD.md).
+[`prd/CONV_GRAPH_TRAINER_PRD.md`](prd/CONV_GRAPH_TRAINER_PRD.md). What a U-Net needs, such as one that splits music into parts,
+came with M77: [`prd/UNET_GRAPH_PRD.md`](prd/UNET_GRAPH_PRD.md).
 
 | Path | Role |
 |---|---|
-| [`Ilgpu/DeviceGraphTrainer.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraphTrainer.cs) · [`DeviceGraph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraph.cs) · [`IlgpuBackend.Graph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/IlgpuBackend.Graph.cs) | **Trains any recorded network on the card.** Run it once on the CPU with a batch of one; the graph behind the loss becomes a list of kernels, with memory that is given out again as soon as nothing reads it. It knows the operations that describe themselves with a `TensorOp` and refuses others beforehand. |
-| [`Core/Onnx/OnnxNetwork.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Onnx/OnnxNetwork.cs) | Writes a recorded network as ONNX, and reads the weights of one. Matrix convolutions are `[inputs, outputs]` here and turned round there. |
-| [`Tests/Networks/NoteNet.cs`](../tests/MintPlayer.AI.ReinforcementLearning.Tests/Networks/NoteNet.cs) | The note network as an example: how a network is defined, recorded (`NoteNetTraining`) and compared with PyTorch. |
+| [`Ilgpu/DeviceGraphTrainer.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraphTrainer.cs) · [`DeviceGraph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/DeviceGraph.cs) · [`IlgpuBackend.Graph.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/IlgpuBackend.Graph.cs) | **Trains any recorded network on the card.** Run it once on the CPU with a batch of one; the graph behind the loss becomes a list of kernels, with memory that is given out again as soon as nothing reads it. It knows the operations that describe themselves with a `TensorOp` and refuses others beforehand. `Step` also takes several batches for one update, and `LastLosses` gives each loss of a sum. |
+| [`Core/Numerics/TensorImageOps.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Numerics/TensorImageOps.cs) · [`TensorUNetOps.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Numerics/TensorUNetOps.cs) · [`TensorOp.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Numerics/TensorOp.cs) | The operations on images with their gradients on the CPU, and the descriptions by which the card and ONNX know them. Layers around them: `Core/Nn/ConvLayers.cs`. |
+| [`Ilgpu/IlgpuBackend.Nvidia.cs`](../src/MintPlayer.AI.ReinforcementLearning.Ilgpu/IlgpuBackend.Nvidia.cs) | **Optional:** NVIDIA's cuBLAS and cuDNN for products and convolutions (`DeviceTrainingOptions.Libraries`). Not in the package; whoever wants them points to their folder. |
+| [`Core/Onnx/OnnxNetwork.cs`](../src/MintPlayer.AI.ReinforcementLearning.Core/Onnx/OnnxNetwork.cs) | Writes a recorded network as ONNX, and reads the weights of one. Matrix convolutions are `[inputs, outputs]` here and turned round there. A network may have several inputs, each with a name. |
+| [`Tests/Networks/NoteNet.cs`](../tests/MintPlayer.AI.ReinforcementLearning.Tests/Networks/NoteNet.cs) | The note network as an example: how a network is defined, recorded (`NoteNetTraining`) and compared with PyTorch. [`SplitterNet.cs`](../tests/MintPlayer.AI.ReinforcementLearning.Tests/Networks/SplitterNet.cs) is the same for a U-Net with two inputs, several outputs beside each other and a sum of losses. |
+
+**Options of the trainer**, all off by default, so that the default gives the same bits as before:
+`HalfPrecision` keeps the results of layers in 16 bits (half the memory); `Libraries` uses NVIDIA's; `ReuseBuffers: false` is
+to compare with. **Kernels** take the kind of number (`Full`, `Small`) as a type argument, so there is one set of them; what a
+sum, a weight or a statistic is stays `float`. **Speed:** `new IlgpuBackend(false, profile: true)` and `TakeProfile()` give the time per
+kernel, and the Bench tool has `graph-bench` (time and memory of a step) and `graph-hash` (whether a change left the trained
+numbers the same, to the bit).
 
 ---
 
@@ -675,7 +685,7 @@ public sealed class CampaignRunner(TimeProvider? timeProvider = null) { … }
 | I want to… | Touch |
 |---|---|
 | Add an NN layer / activation | `Core/Nn/` (new `IModule`); add the op to `IComputeBackend` + `ManagedBackend` (+ ILGPU kernel) if it's new. |
-| Train another network on the GPU | Define it with the operations of `Core/Numerics` and give its loss to `DeviceGraphTrainer` (§9, any recorded network). A new operation needs a `TensorOp`, a case in `DeviceGraph` with its kernels, and one in `OnnxNetwork`. |
+| Train another network on the GPU | Define it with the operations of `Core/Numerics` and give its loss to `DeviceGraphTrainer` (§9, any recorded network). A new operation needs a `TensorOp`, a case in `DeviceGraph` (`Count`, `Forward`, `Backward`) with its kernels in `IlgpuBackend.Graph.cs`, and one in `OnnxNetwork`; test it with `OnDeviceAndInOnnx` in `UNetOpsTests`. Compare `graph-hash` before and after. |
 | Add a backend op | Declare in `IComputeBackend`, implement in `ManagedBackend` (reference) + `Ilgpu`, route in `AdaptiveBackend`. |
 | Switch to GPU / force CPU | Set `Backend.Current = new AdaptiveBackend()` (or `new ManagedBackend()`) at startup. |
 | Add / tune a trainer | `Core/Training/` (`DqnOptions` knobs, or a new `…Trainer.cs`). |
