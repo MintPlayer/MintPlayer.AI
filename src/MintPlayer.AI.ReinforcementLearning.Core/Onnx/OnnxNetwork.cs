@@ -55,7 +55,11 @@ public sealed class OnnxNetwork
                 case ChannelOffsetOp offset:
                     Keep(tensor.Parents[1], [1, offset.Channels, 1, offset.Width]);
                     break;
-                case AddOp or ReluOp:
+                case ConvTransposeOp { Shape: var s }: // [outputs, inputs] here, inputs first there
+                    Keep(tensor.Parents[1], [s.InC, s.OutC, s.KH, s.KW], turned: true);
+                    Keep(tensor.Parents[2], [s.OutC]);
+                    break;
+                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp:
                     break;
                 default:
                     throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
@@ -82,7 +86,14 @@ public sealed class OnnxNetwork
         {
             values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
             int[] from = shapes[tensor.Parents[0]];
-            shapes[tensor] = tensor.Op is ConvOp { Shape: var s } ? s.IsPointwise ? [s.OutC, from[1], from[2]] : [s.OutC, s.OutH, s.OutW] : from;
+            shapes[tensor] = tensor.Op switch
+            {
+                ConvOp { Shape: { IsPointwise: true } s } => [s.OutC, from[1], from[2]],
+                ConvOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
+                ConvTransposeOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
+                ConcatOp c => [c.ChannelsA + c.ChannelsB, c.Height, c.Width],
+                _ => from,
+            };
             graph.Message(1, Node(tensor, values));
         }
         graph.Text(2, name);
@@ -115,8 +126,27 @@ public sealed class OnnxNetwork
                 attributes.Add(Attribute("epsilon", 1).Float(2, norm.Epsilon));
                 attributes.Add(Attribute("momentum", 1).Float(2, 1f - norm.Momentum)); // what stays, instead of what comes in
                 break;
+            case ConvTransposeOp { Shape: var s }:
+                kind = "ConvTranspose";
+                Integers("kernel_shape", s.KH, s.KW);
+                Integers("pads", s.PadH, s.PadW, s.PadH, s.PadW);
+                Integers("strides", s.StrideH, s.StrideW);
+                break;
+            case ConcatOp:
+                kind = "Concat";
+                attributes.Add(Attribute("axis", 2).Int(3, 1));
+                break;
             case ReluOp:
                 kind = "Relu";
+                break;
+            case SigmoidOp:
+                kind = "Sigmoid";
+                break;
+            case TanhOp:
+                kind = "Tanh";
+                break;
+            case MulOp:
+                kind = "Mul";
                 break;
             case AddOp or ChannelOffsetOp:
                 kind = "Add";

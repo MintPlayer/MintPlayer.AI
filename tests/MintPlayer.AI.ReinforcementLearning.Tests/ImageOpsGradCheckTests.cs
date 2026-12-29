@@ -67,6 +67,35 @@ public class ImageOpsGradCheckTests
             Noise(3, 2 * 4), Noise(2), Noise(2));
     }
 
+    [Theory]
+    [InlineData(2, 2, 2, 2, 0, 0)]
+    [InlineData(4, 3, 2, 1, 1, 0)]
+    [InlineData(2, 3, 3, 2, 0, 1)] // the stride leaves gaps in one direction
+    public void ConvTranspose2D(int kH, int kW, int strideH, int strideW, int padH, int padW)
+    {
+        var shape = new ConvTranspose2DShape(3, 4, 5, 2, kH, kW, strideH, strideW, padH, padW);
+        Check(t => t[0].ConvTranspose2D(t[1], t[2], shape), Noise(2, 3 * 4 * 5), Noise(2 * kH * kW, 3), Noise(2));
+    }
+
+    [Fact]
+    public void ConcatChannels() => Check(t => t[0].ConcatChannels(t[1], 2, 1, 3, 4), Noise(2, 24), Noise(2, 12));
+
+    [Fact]
+    public void ConcatChannels_of_one_tensor_with_itself() => Check(t => t[0].ConcatChannels(t[0], 2, 2, 3, 2), Noise(2, 12));
+
+    [Fact]
+    public void Sigmoid() => Check(t => t[0].Sigmoid(), Noise(2, 6));
+
+    [Fact]
+    public void Mul()
+    {
+        Check(t => t[0].Mul(t[1]), Noise(2, 6), Noise(2, 6));
+        Check(t => t[0].Mul(t[0]), Noise(2, 6));
+        var mix = new Tensor(Noise(2, 6).Data, 2, 6);
+        Check(t => mix.Mul(t[0]), Noise(2, 6));
+        Assert.Null(mix.Grad);
+    }
+
     [Fact]
     public void AddChannelOffset() => Check(t => t[0].AddChannelOffset(t[1], 2, 3, 4), Noise(2, 24), Noise(2, 4));
 
@@ -84,6 +113,9 @@ public class ImageOpsGradCheckTests
         var x = Noise(1, 2 * 4 * 4);
         Assert.Throws<ArgumentException>(() => x.Conv2D(Noise(2 * 9 * 9, 1), Noise(1), new Conv2DShape(2, 4, 4, 1, 9, 9)));
         Assert.Throws<ArgumentException>(() => x.DepthwiseConv2D(Noise(2, 9), Noise(2), new Conv2DShape(2, 4, 4, 3, 3, 3)));
+        Assert.Throws<ArgumentException>(() => x.ConvTranspose2D(Noise(4, 2), Noise(1), new ConvTranspose2DShape(2, 4, 4, 1, 1, 1, PadH: 2)));
+        Assert.Throws<ArgumentException>(() => x.ConvTranspose2D(Noise(2, 4), Noise(1), new ConvTranspose2DShape(2, 4, 4, 1, 2, 2)));
+        Assert.Throws<ArgumentException>(() => x.ConcatChannels(x, 2, 1, 4, 4));
         Assert.Throws<ArgumentException>(() => x.Conv1x1(Noise(3, 2), Noise(2), 3, 2));
         Assert.Throws<ArgumentException>(() => x.AddChannelOffset(Noise(2, 3), 2, 4, 4));
         Assert.Throws<ArgumentException>(() => x.BceWithLogits(Noise(1, 32), new Tensor(new float[32], 1, 32)));

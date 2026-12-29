@@ -59,15 +59,16 @@ public sealed partial class IlgpuBackend
     }
 
     /// <summary>y[channel, pixel] = Σ weight[tap, channel] · seen(tap, pixel) + bias. A part is an image.</summary>
-    internal readonly struct ConvForwardLayout(ConvGeometry g) : IProductLayout
+    internal readonly struct ConvForwardLayout(ConvGeometry g, bool bias = true) : IProductLayout
     {
         private readonly ConvGeometry _g = g;
+        private readonly int _bias = bias ? 1 : 0;
         public int Rows => _g.OutC;
         public int Cols => _g.OutPixels;
         public int Reduction(int part) => _g.Taps;
         public float A(V weight, int part, int row, int k) => weight[k * _g.OutC + row];
         public float B(V x, int part, int k, int col) => _g.Seen(x, part, k, col);
-        public float Start(V bias, int row) => bias[row];
+        public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
         public int Target(int part, int row, int col) => (part * _g.OutC + row) * _g.OutPixels + col;
     }
 
@@ -88,10 +89,12 @@ public sealed partial class IlgpuBackend
     /// <summary>
     /// dx[channel, pixel] = Σ over the outputs that saw the pixel. With a stride, a pixel is seen by only some of the
     /// weights, and by which depends on its place within the stride: each such place is a part, and only its weights are summed.
+    /// With a bias it is a transposed convolution.
     /// </summary>
-    internal readonly struct ConvInputLayout(ConvGeometry g) : IProductLayout
+    internal readonly struct ConvInputLayout(ConvGeometry g, bool bias = false) : IProductLayout
     {
         private readonly ConvGeometry _g = g;
+        private readonly int _bias = bias ? 1 : 0;
         private readonly int _tapsH = (g.KH + g.SH - 1) / g.SH, _tapsW = (g.KW + g.SW - 1) / g.SW, _cellsH = (g.InH + g.SH - 1) / g.SH, _cellsW = (g.InW + g.SW - 1) / g.SW;
         public int Rows => _g.InC;
         public int Cols => _cellsH * _cellsW;
@@ -116,7 +119,7 @@ public sealed partial class IlgpuBackend
             return h < _g.OutH && w < _g.OutW ? dy[((part / (_g.SH * _g.SW) * _g.OutC + k / (_tapsH * _tapsW)) * _g.OutH + h) * _g.OutW + w] : 0f;
         }
 
-        public float Start(V bias, int row) => 0f;
+        public float Start(V bias, int row) => _bias == 1 ? bias[row] : 0f;
 
         public int Target(int part, int row, int col)
         {
@@ -392,6 +395,33 @@ public sealed partial class IlgpuBackend
 
     internal void ReluTo(V x, V y) => Kernel(nameof(ReluTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(ReluTo_Kernel))((int)x.Length, x, y);
     private static void ReluTo_Kernel(Index1D i, V x, V y) => y[i] = x[i] > 0f ? x[i] : 0f;
+
+    internal void MulTo(V a, V b, V product) => Kernel(nameof(MulTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V>(MulTo_Kernel))((int)product.Length, a, b, product);
+    private static void MulTo_Kernel(Index1D i, V a, V b, V product) => product[i] = a[i] * b[i];
+
+    internal void SigmoidTo(V x, V y) => Kernel(nameof(SigmoidTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(SigmoidTo_Kernel))((int)x.Length, x, y);
+    private static void SigmoidTo_Kernel(Index1D i, V x, V y) => y[i] = 1f / (1f + XMath.Exp(-x[i]));
+
+    /// <summary>In place, from the result of the sigmoid.</summary>
+    internal void SigmoidBackward(V d, V y) => Kernel(nameof(SigmoidBackward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(SigmoidBackward_Kernel))((int)d.Length, d, y);
+    private static void SigmoidBackward_Kernel(Index1D i, V d, V y) => d[i] *= y[i] * (1f - y[i]);
+
+    internal void TanhTo(V x, V y) => Kernel(nameof(TanhTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(TanhTo_Kernel))((int)x.Length, x, y);
+    private static void TanhTo_Kernel(Index1D i, V x, V y) => y[i] = XMath.Tanh(x[i]);
+
+    /// <summary>In place, from the result of the tangent.</summary>
+    internal void TanhBackward(V d, V y) => Kernel(nameof(TanhBackward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V>(TanhBackward_Kernel))((int)d.Length, d, y);
+    private static void TanhBackward_Kernel(Index1D i, V d, V y) => d[i] *= 1f - y[i] * y[i];
+
+    /// <summary>
+    /// Copies <paramref name="size"/> numbers of every example. The two sides may lie differently: an example starts every
+    /// <c>Stride</c> numbers, and the block <c>At</c> numbers further.
+    /// </summary>
+    internal void CopyBlocks(V from, int fromStride, int fromAt, V to, int toStride, int toAt, int size, int examples)
+        => Kernel(nameof(CopyBlocks), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, int, Index2D, Index2D>(CopyBlocks_Kernel))(size * examples, from, to, size, new Index2D(fromStride, fromAt), new Index2D(toStride, toAt));
+
+    private static void CopyBlocks_Kernel(Index1D i, V from, V to, int size, Index2D source, Index2D target)
+        => to[i / size * target.X + target.Y + i % size] = from[i / size * source.X + source.Y + i % size];
 
     /// <summary>[C, W] at every row of an image.</summary>
     internal void AddOffset(V x, V offset, V y, int height, int width)

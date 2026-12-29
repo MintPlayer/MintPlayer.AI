@@ -169,9 +169,26 @@ internal sealed class DeviceGraph : IDisposable
                 Data(parents[0]);
                 Data(parents[1]);
                 break;
-            case ReluOp:
+            case ConcatOp:
+                Data(parents[0]);
+                Data(parents[1]);
+                break;
+            case MulOp:
+                Data(parents[0]);
+                Data(parents[1]);
+                // The gradient of one side is made from the other. A side is kept only for that.
+                if (NeedsGradient(parents[0])) Reads(parents[1]);
+                if (NeedsGradient(parents[1])) Reads(parents[0]);
+                break;
+            case ReluOp or SigmoidOp or TanhOp:
                 Data(parents[0]);
                 if (_backward) Reads(node);
+                break;
+            case ConvTransposeOp:
+                Data(parents[0]);
+                Trained(parents[1]);
+                Trained(parents[2]);
+                if (_backward) Reads(parents[0]);
                 break;
             case ConvOp conv:
                 Data(parents[0]);
@@ -256,9 +273,38 @@ internal sealed class DeviceGraph : IDisposable
                 _steps.Add(() => _backend.AddTo(View(from), View(other), View(to)));
                 Done(node.Parents[1]);
                 break;
+            case ConcatOp:
+            {
+                var second = _values[node.Parents[1]];
+                int sizeA = from.Length / _batch, sizeB = second.Length / _batch;
+                _steps.Add(() =>
+                {
+                    _backend.CopyBlocks(View(from), sizeA, 0, View(to), sizeA + sizeB, 0, sizeA, _batch);
+                    _backend.CopyBlocks(View(second), sizeB, 0, View(to), sizeA + sizeB, sizeA, sizeB, _batch);
+                });
+                Done(node.Parents[1]);
+                break;
+            }
+            case MulOp:
+                var factor = _values[node.Parents[1]];
+                _steps.Add(() => _backend.MulTo(View(from), View(factor), View(to)));
+                Done(node.Parents[1]);
+                break;
             case ReluOp:
                 _steps.Add(() => _backend.ReluTo(View(from), View(to)));
                 break;
+            case SigmoidOp:
+                _steps.Add(() => _backend.SigmoidTo(View(from), View(to)));
+                break;
+            case TanhOp:
+                _steps.Add(() => _backend.TanhTo(View(from), View(to)));
+                break;
+            case ConvTransposeOp up:
+            {
+                var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(up.Shape.Mirror));
+                _steps.Add(() => _backend.Product(weight(), View(from), bias(), View(to), new ConvInputLayout(g, bias: true), _batch * g.SH * g.SW));
+                break;
+            }
             case ConvOp conv:
             {
                 var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(conv.Shape));
@@ -331,11 +377,59 @@ internal sealed class DeviceGraph : IDisposable
                 }
                 else Give(NeedsGradient(x) ? x : node.Parents[1], d);
                 break;
-            case ReluOp:
+            case ConcatOp:
+            {
+                int sizeA = _values[x].Length / _batch, sizeB = _values[node.Parents[1]].Length / _batch;
+                foreach (var (parent, size, at) in new[] { (x, sizeA, 0), (node.Parents[1], sizeB, sizeA) })
+                {
+                    if (!NeedsGradient(parent)) continue;
+                    var part = Allocate((long)size * _batch);
+                    _steps.Add(() => _backend.CopyBlocks(View(d), sizeA + sizeB, at, View(part), size, 0, size, _batch));
+                    Give(parent, part);
+                }
+                Release(d);
+                break;
+            }
+            case MulOp:
+            {
+                var other = node.Parents[1];
+                bool first = NeedsGradient(x), second = NeedsGradient(other);
+                var (a, b) = (_values[x], _values[other]);
+                if (first && second)
+                {
+                    var copy = Allocate(d.Length); // before d itself changes
+                    _steps.Add(() =>
+                    {
+                        _backend.MulTo(View(d), View(a), View(copy));
+                        _backend.MulTo(View(d), View(b), View(d));
+                    });
+                    Done(x);
+                    Done(other);
+                    Give(other, copy);
+                    Give(x, d);
+                }
+                else
+                {
+                    var (kept, into, fixedSide) = first ? (b, x, other) : (a, other, x);
+                    _steps.Add(() => _backend.MulTo(View(d), View(kept), View(d)));
+                    Done(fixedSide);
+                    Give(into, d);
+                }
+                break;
+            }
+            case ReluOp or SigmoidOp or TanhOp:
                 var y = _values[node];
-                _steps.Add(() => _backend.LaunchReluBackward(View(d), View(y)));
+                _steps.Add(node.Op switch
+                {
+                    SigmoidOp => () => _backend.SigmoidBackward(View(d), View(y)),
+                    TanhOp => () => _backend.TanhBackward(View(d), View(y)),
+                    _ => () => _backend.LaunchReluBackward(View(d), View(y)),
+                });
                 Done(node);
                 Give(x, d);
+                break;
+            case ConvTransposeOp up:
+                TransposedBackward(node, up, d);
                 break;
             case ConvOp conv:
                 ConvBackward(node, conv, d);
@@ -372,14 +466,7 @@ internal sealed class DeviceGraph : IDisposable
         var (x, g) = (node.Parents[0], new ConvGeometry(conv.Shape));
         var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
 
-        var (width, height) = RowsOf(g.OutPixels);
-        var rows = Allocate((long)_batch * g.OutC * height);
-        _steps.Add(() =>
-        {
-            _backend.SumRows(View(d), View(d), View(rows), width, height, IlgpuBackend.RowSum.Values);
-            _backend.SumChannels(View(rows), dBias, height, 1f);
-        });
-        Release(rows);
+        BiasBackward(d, g.OutC, g.OutPixels, dBias);
 
         if (conv.Depthwise)
         {
@@ -391,21 +478,7 @@ internal sealed class DeviceGraph : IDisposable
             });
             Release(parts);
         }
-        else
-        {
-            // A gradient of few numbers keeps only few groups busy: cut the sum in pieces until there are enough.
-            int groups = ((g.Taps + 79) / 80) * ((g.OutC + 63) / 64), pieces = Math.Clamp(512 / (groups * _batch), 1, Math.Max(1, g.OutPixels / 256));
-            int chunk = (g.OutPixels + pieces - 1) / pieces, all = _batch * pieces, size = g.Taps * g.OutC;
-            var parts = Allocate((long)all * size);
-            _steps.Add(() =>
-            {
-                if (conv.Shape.IsPointwise)
-                    _backend.Product(View(from), View(d), dBias, View(parts), new StridedLayout(g.InC, g.OutC, g.OutPixels, g.OutPixels, 1, g.InC * g.OutPixels, 1, g.OutPixels, g.OutC * g.OutPixels, size, bias: false, pieces, chunk), all);
-                else _backend.Product(View(from), View(d), dBias, View(parts), new ConvWeightLayout(g, pieces, chunk), all);
-                _backend.SumParts(View(parts), dWeight);
-            });
-            Release(parts);
-        }
+        else WeightBackward(g, conv.Shape.IsPointwise, from, d, dWeight);
         Done(x);
 
         if (NeedsGradient(x))
@@ -421,6 +494,53 @@ internal sealed class DeviceGraph : IDisposable
             Give(x, to);
         }
         Release(d);
+    }
+
+    /// <summary>The kernels of a convolution with their roles exchanged: <c>g</c> goes from the large image to the small one, so here the large one is the output.</summary>
+    private void TransposedBackward(Tensor node, ConvTransposeOp up, Slot d)
+    {
+        var (x, g) = (node.Parents[0], new ConvGeometry(up.Shape.Mirror));
+        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        BiasBackward(d, g.InC, g.InPixels, dBias);
+        WeightBackward(g, pointwise: false, d, from, dWeight);
+        Done(x);
+        if (NeedsGradient(x))
+        {
+            var to = Allocate(x);
+            _steps.Add(() => _backend.Product(weight(), View(d), dBias, View(to), new ConvForwardLayout(g, bias: false), _batch));
+            Give(x, to);
+        }
+        Release(d);
+    }
+
+    /// <summary>The sum of a gradient per channel.</summary>
+    private void BiasBackward(Slot d, int channels, int pixels, V dBias)
+    {
+        var (width, height) = RowsOf(pixels);
+        var rows = Allocate((long)_batch * channels * height);
+        _steps.Add(() =>
+        {
+            _backend.SumRows(View(d), View(d), View(rows), width, height, IlgpuBackend.RowSum.Values);
+            _backend.SumChannels(View(rows), dBias, height, 1f);
+        });
+        Release(rows);
+    }
+
+    /// <summary>From what a convolution read (<paramref name="x"/>) and the gradient of what it wrote (<paramref name="dy"/>); a transposed one gives them the other way round.</summary>
+    private void WeightBackward(ConvGeometry g, bool pointwise, Slot x, Slot dy, V dWeight)
+    {
+        // A gradient of few numbers keeps only few groups busy: cut the sum in pieces until there are enough.
+        int groups = ((g.Taps + 79) / 80) * ((g.OutC + 63) / 64), pieces = Math.Clamp(512 / (groups * _batch), 1, Math.Max(1, g.OutPixels / 256));
+        int chunk = (g.OutPixels + pieces - 1) / pieces, all = _batch * pieces, size = g.Taps * g.OutC;
+        var parts = Allocate((long)all * size);
+        _steps.Add(() =>
+        {
+            if (pointwise)
+                _backend.Product(View(x), View(dy), dWeight, View(parts), new StridedLayout(g.InC, g.OutC, g.OutPixels, g.OutPixels, 1, g.InC * g.OutPixels, 1, g.OutPixels, g.OutC * g.OutPixels, size, bias: false, pieces, chunk), all);
+            else _backend.Product(View(x), View(dy), dWeight, View(parts), new ConvWeightLayout(g, pieces, chunk), all);
+            _backend.SumParts(View(parts), dWeight);
+        });
+        Release(parts);
     }
 
     /// <summary>A gradient for <paramref name="tensor"/>, whose place now belongs to it; a second one is added to the first.</summary>

@@ -27,7 +27,7 @@ public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor bias) :
 
     public IEnumerable<Tensor> Parameters() => [Weight, Bias];
 
-    protected static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
+    protected internal static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
     {
         var tensor = Tensor.Zeros(shape);
         double bound = 1 / Math.Sqrt(inputs);
@@ -56,6 +56,20 @@ public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshi
     : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), Uniform(rng, inC, outC))
 {
     public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, Bias, Shape.InC, Shape.OutC);
+}
+
+/// <summary>
+/// Enlarges an image (PyTorch's <c>ConvTranspose2d</c>): 2x2 with stride 2, or 4x4 with stride 2 and padding 1, doubles both
+/// sides. Weight [outC·kH·kW, inC]. It starts as in PyTorch, which here counts the outputs instead of the inputs.
+/// </summary>
+public sealed class ConvTranspose2DLayer(ConvTranspose2DShape shape, Xoshiro256StarStar rng) : IModule
+{
+    public ConvTranspose2DShape Shape { get; } = shape;
+    public Tensor Weight { get; } = ConvLayer.Uniform(rng, shape.OutC * shape.KH * shape.KW, shape.OutC * shape.KH * shape.KW, shape.InC);
+    public Tensor Bias { get; } = ConvLayer.Uniform(rng, shape.OutC * shape.KH * shape.KW, shape.OutC);
+
+    public Tensor Forward(Tensor input) => input.ConvTranspose2D(Weight, Bias, Shape);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
 }
 
 /// <summary>
