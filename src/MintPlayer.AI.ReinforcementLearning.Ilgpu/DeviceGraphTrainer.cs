@@ -10,8 +10,14 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// <param name="AverageDecay">0 for no running average.</param>
 /// <param name="ReuseBuffers">False gives every intermediate result memory of its own, to compare with.</param>
 /// <param name="Libraries">Let NVIDIA's libraries do the matrix products and convolutions. The last digits differ from those of our own kernels.</param>
+/// <param name="HalfPrecision">
+/// Keep the results of the layers and their gradients in 16 bits, which takes about half the memory. Weights, their
+/// gradients and the state of the optimizer stay in 32. Numbers above 65,504 do not fit, so scale the inputs. A step whose
+/// gradients became too large for 16 bits is skipped, and the next ones use a smaller <see cref="DeviceGraphTrainer.LossScale"/>. To know
+/// that, every step waits for the device.
+/// </param>
 public sealed record DeviceTrainingOptions(float WeightDecay = 1e-2f, float Beta1 = 0.9f, float Beta2 = 0.999f, float Epsilon = 1e-8f,
-    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true, NvidiaLibraries? Libraries = null);
+    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true, NvidiaLibraries? Libraries = null, bool HalfPrecision = false);
 
 /// <summary>
 /// Trains a network on the device from a recording of it, so that a new network needs no trainer of its own (PLAN
@@ -27,13 +33,13 @@ public sealed class DeviceGraphTrainer : IDisposable
 {
     private readonly IlgpuBackend _backend;
     private readonly DeviceTrainingOptions _options;
-    private readonly DeviceGraph _graph;
+    private readonly IDeviceGraph _graph;
     private readonly Tensor[] _stored;
     private readonly int _trainable;
     private readonly string _signature;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm;
     private MemoryBuffer1D<float, Stride1D.Dense>? _gradientSum, _lossSum; // for a step with several batches
-    private int _step, _averageUpdates;
+    private int _step, _averageUpdates, _goodSteps;
 
     /// <param name="loss">A recorded loss (<see cref="Tensor.BceWithLogits"/>, <see cref="Tensor.L1Loss"/>, <see cref="Tensor.SquaredLoss"/>), or several in <see cref="Tensor.SumLosses"/>.</param>
     /// <param name="inputs">The tensors that change with every batch, in the order in which <see cref="Step"/> gets them.</param>
@@ -59,7 +65,8 @@ public sealed class DeviceGraphTrainer : IDisposable
             _rows = Zeros((_trainable + 1023) / 1024);
             _blocks = Zeros(((int)_rows.Length + 63) / 64);
             _squaredNorm = Zeros(1);
-            _graph = new DeviceGraph(backend, loss, inputs, _stored, () => _weights.View, _gradients.View, batch, backward: true, options.ReuseBuffers, options.Libraries);
+            _graph = Graph(loss, inputs, () => _weights.View, batch, backward: true, options.ReuseBuffers);
+            if (options.HalfPrecision) _graph.Scale = 65536f;
             CopyFromNetwork();
         }
 
@@ -71,12 +78,25 @@ public sealed class DeviceGraphTrainer : IDisposable
         }
     }
 
+    private IDeviceGraph Graph(Tensor root, IReadOnlyList<Tensor> inputs, Func<ArrayView1D<float, Stride1D.Dense>> weights, int batch, bool backward, bool reuse)
+    {
+        return !_options.HalfPrecision ? Of<Full>() : _backend.Accelerator.AcceleratorType == AcceleratorType.CPU ? Of<SmallOnCpu>() : Of<Small>();
+
+        IDeviceGraph Of<T>() where T : unmanaged, INumber<T> => new DeviceGraph<T>(_backend, root, inputs, _stored, weights, _gradients.View, batch, backward, reuse, _options.Libraries);
+    }
+
     public int Batch { get; }
 
     /// <summary>What the intermediate results take on the device; known before the first step allocates it.</summary>
     public long IntermediateBytes => _graph.PeakBytes;
 
-    /// <summary>Steps taken, those before a restart included.</summary>
+    /// <summary>
+    /// With <see cref="DeviceTrainingOptions.HalfPrecision"/>: what the loss is multiplied with, so that small gradients do not vanish in 16 bits.
+    /// It is halved when a step is skipped, and doubled after 2,000 good ones in a row. Otherwise 1.
+    /// </summary>
+    public float LossScale => _graph.Scale;
+
+    /// <summary>Steps taken, those before a restart included and those that were skipped not.</summary>
     public int StepCount => _step;
 
     /// <summary>
@@ -139,9 +159,11 @@ public sealed class DeviceGraphTrainer : IDisposable
 
     private void Update(ArrayView1D<float, Stride1D.Dense> gradient, float learningRate)
     {
+        if (_options.HalfPrecision) _backend.ScaleBy(gradient, 1f / _graph.Scale);
+        _graph.Total(gradient, _rows.View, _blocks.View, _squaredNorm.View, RowSum.Squares, 1f);
+        if (_options.HalfPrecision && !Usable()) return;
         _step++;
         float correction1 = (float)(1 - Math.Pow(_options.Beta1, _step)), correction2 = (float)(1 - Math.Pow(_options.Beta2, _step));
-        _graph.Total(gradient, _rows.View, _blocks.View, _squaredNorm.View, IlgpuBackend.RowSum.Squares, 1f);
         _backend.AdamWUpdate(_weights.View.SubView(0, _trainable), gradient, _m.View, _v.View, _squaredNorm.View,
             new AdamWStep(learningRate, 1f - learningRate * _options.WeightDecay, _options.Beta1, _options.Beta2, _options.Epsilon, correction1, correction2, _options.ClipNorm));
         if (_options.AverageDecay > 0)
@@ -149,6 +171,23 @@ public sealed class DeviceGraphTrainer : IDisposable
             _backend.MoveAverage(_average.View, _weights.View, _averageUpdates == 0 ? 0f : _options.AverageDecay);
             _averageUpdates++;
         }
+    }
+
+    /// <summary>Whether everything fitted in 16 bits, and the scale for the next step.</summary>
+    private bool Usable()
+    {
+        _backend.Mark(BetweenKernels);
+        var norm = new float[1];
+        _squaredNorm.View.CopyToCPU(norm);
+        if (float.IsFinite(norm[0]))
+        {
+            if (++_goodSteps < 2000) return true;
+            (_graph.Scale, _goodSteps) = (_graph.Scale * 2f, 0);
+            return true;
+        }
+        if (_graph.Scale <= 1f) throw new InvalidOperationException("The gradients are not finite, however small the loss is made. A number above 65,504, such as one in an input, does not fit in half precision.");
+        (_graph.Scale, _goodSteps) = (_graph.Scale / 2f, 0);
+        return false;
     }
 
     private void Check(IReadOnlyList<float[]> inputs)
@@ -183,6 +222,7 @@ public sealed class DeviceGraphTrainer : IDisposable
         {
             Gradients(inputs);
             var all = new float[_trainable];
+            if (_options.HalfPrecision) _backend.ScaleBy(_gradients.View, 1f / _graph.Scale);
             _gradients.View.CopyToCPU(all);
             return (ReadLoss(_graph.View(_graph.Losses!)), Split(all).ToArray());
         }
@@ -209,7 +249,7 @@ public sealed class DeviceGraphTrainer : IDisposable
     }
 
     /// <summary>All that is needed to continue exactly from here.</summary>
-    public NetworkTrainingState Export() => new(_signature, _step, Download(_weights), Download(_m), Download(_v), Download(_average), _averageUpdates);
+    public NetworkTrainingState Export() => new(_signature, _step, Download(_weights), Download(_m), Download(_v), Download(_average), _averageUpdates, _options.HalfPrecision ? _graph.Scale : 0f, _goodSteps);
 
     public void Import(NetworkTrainingState state)
     {
@@ -218,7 +258,8 @@ public sealed class DeviceGraphTrainer : IDisposable
         Upload(_m, state.FirstMoments);
         Upload(_v, state.SecondMoments);
         Upload(_average, state.Average);
-        (_step, _averageUpdates) = (state.Step, state.AverageUpdates);
+        (_step, _averageUpdates, _goodSteps) = (state.Step, state.AverageUpdates, state.GoodSteps);
+        if (_options.HalfPrecision && state.LossScale > 0f) _graph.Scale = state.LossScale;
     }
 
     /// <summary>
@@ -230,7 +271,7 @@ public sealed class DeviceGraphTrainer : IDisposable
 
     /// <summary>The same for a network with several inputs, in the order in which <see cref="DeviceGraphForward.Run(IReadOnlyList{float[]})"/> gets them.</summary>
     public DeviceGraphForward CreateForward(Tensor output, IReadOnlyList<Tensor> inputs, int batch, bool average)
-        => new(_backend, new DeviceGraph(_backend, output, inputs, _stored, () => average ? _average.View : _weights.View, _gradients.View, batch, backward: false, reuse: true, _options.Libraries));
+        => new(_backend, Graph(output, inputs, () => average ? _average.View : _weights.View, batch, backward: false, reuse: true));
 
     private float[] Download(MemoryBuffer1D<float, Stride1D.Dense> buffer)
     {
@@ -263,9 +304,9 @@ public sealed class DeviceGraphTrainer : IDisposable
 public sealed class DeviceGraphForward : IDisposable
 {
     private readonly IlgpuBackend _backend;
-    private readonly DeviceGraph _graph;
+    private readonly IDeviceGraph _graph;
 
-    internal DeviceGraphForward(IlgpuBackend backend, DeviceGraph graph) => (_backend, _graph) = (backend, graph);
+    internal DeviceGraphForward(IlgpuBackend backend, IDeviceGraph graph) => (_backend, _graph) = (backend, graph);
 
     public float[] Run(float[] input) => Run([input]);
 

@@ -366,7 +366,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.8** ✅ | Several batches in one step | #81 | |
 | **M77.9** ✅ | The profiler, and the profile of both networks | #82.1 | S6 |
 | **M77.10** ✅ | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's | #82.4 | S7 |
-| **M77.10b** | Half precision, as an option (§4.12) | #82.2–3 | |
+| **M77.10b** ✅ | Half precision, as an option (§4.12) | #82.2–3 | |
 | **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
 M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all.
@@ -416,6 +416,22 @@ would refuse the checkpoints of the note network that exist now.
 - `new DeviceTrainingOptions(Libraries: new(folder))`. With `FullPrecision: true` the gradients agree with ours within 1e-4, with
   TF32 within 1e-2. If the libraries or the card are missing, the trainer says so instead of quietly running slower.
 - The tests need `MINTPLAYER_NVIDIA_LIBRARIES` (the folder) and an NVIDIA card. Elsewhere, CI included, they show up as skipped.
+
+### M77.10b: half precision, measured
+
+`graph-bench … half`, the same day and card:
+
+| | 32 bits | 16 bits | Libraries, TF32 | Libraries, 16 bits | PyTorch, 16 bits |
+|---|---|---|---|---|---|
+| Note network, batch 16 | 648 ms, 3,716 MB | 601 ms, **1,895 MB** | 427 ms | **373 ms** | 319 ms |
+| `SplitterNet`, batch 4 | 164 ms, 851 MB | 154 ms, **455 MB** | 96 ms | **76 ms** | not measured |
+
+- The memory halves, and the libraries make it faster as well: 1.17x PyTorch in the same precision.
+- With the option off both hashes of M77.0 are the same as before. The kernels now take the kind of number as a type argument; the
+  versions before and after differ by no more than about 2% in time, in both directions, as the card warms up.
+- **ILGPU's CPU accelerator cuts a number off to 16 bits where a card rounds it** (`HalfExtensions.ConvertFloatToHalf`). Errors
+  that all point the same way do not cancel: the gradient of one bias was off by 38% there, against less than 3% on the card. So
+  on that accelerator the kernels round before they convert (`SmallOnCpu`), and it now stays below 3% too.
 
 ### S7: beside PyTorch
 

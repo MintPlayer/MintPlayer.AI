@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using ILGPU.Runtime;
 using ILGPU.Runtime.Cuda;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using D = ILGPU.Stride1D.Dense;
 using V = ILGPU.Runtime.ArrayView1D<float, ILGPU.Stride1D.Dense>;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
@@ -15,7 +16,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// <param name="Folder">Where the files of both are.</param>
 /// <param name="FullPrecision">
 /// False lets the libraries round the numbers that go into a product to 19 bits (TF32), as PyTorch does by default in its
-/// convolutions; a result is then off by about 0.03%. True keeps all 32 bits, and is slower.
+/// convolutions; a result is then off by about 0.03%. True keeps all 32 bits, and is slower. With <see cref="DeviceTrainingOptions.HalfPrecision"/> it makes no difference.
 /// </param>
 public sealed record NvidiaLibraries(string Folder, bool FullPrecision = false);
 
@@ -34,12 +35,13 @@ public sealed partial class IlgpuBackend
     }
 
     /// <summary><c>to[column, row] = from[row, column]</c>. The libraries have the outputs of a weight first.</summary>
-    internal void Turn(V from, V to, int columns) => Kernel(nameof(Turn), acc => acc.LoadAutoGroupedStreamKernel<ILGPU.Index1D, V, V, int>(Turn_Kernel))((int)to.Length, from, to, columns);
+    internal void Turn<TFrom, T>(ArrayView1D<TFrom, D> from, ArrayView1D<T, D> to, int columns) where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
+        => Kernel(("Turn", typeof(TFrom), typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<ILGPU.Index1D, ArrayView1D<TFrom, D>, ArrayView1D<T, D>, int>(Turn_Kernel<TFrom, T>), "Turn")((int)to.Length, from, to, columns);
 
-    private static void Turn_Kernel(ILGPU.Index1D i, V from, V to, int columns)
+    private static void Turn_Kernel<TFrom, T>(ILGPU.Index1D i, ArrayView1D<TFrom, D> from, ArrayView1D<T, D> to, int columns) where TFrom : unmanaged, INumber<TFrom> where T : unmanaged, INumber<T>
     {
         int rows = from.IntLength / columns;
-        to[i] = from[i % rows * columns + i / rows];
+        to[i] = default(T).Of(from[i % rows * columns + i / rows].Value);
     }
 
     /// <summary>What to calculate of a convolution from the other two: its output, or the gradient of its input or weight.</summary>
@@ -64,21 +66,24 @@ public sealed partial class IlgpuBackend
             Native.Dnn(Native.cudnnSetStream(_dnn, stream));
         }
 
-        private static nint At(V view) => view.BaseView.LoadEffectiveAddressAsPtr();
+        // What both libraries call 32 and 16 bits. With 16 they still add up in 32.
+        private static int Kind<T>() => typeof(T) == typeof(Small) ? 2 : 0;
+
+        private static nint At<T>(ArrayView1D<T, D> view) where T : unmanaged => view.BaseView.LoadEffectiveAddressAsPtr();
 
         /// <summary>
         /// <c>c = a · b</c> for each part, in the way of cuBLAS: the numbers of a <i>column</i> lie next to each other, <c>ld</c> is the
         /// distance between columns, and <c>next</c> that between parts.
         /// </summary>
-        public unsafe void Product((V At, bool Turned, int Ld, long Next) a, (V At, bool Turned, int Ld, long Next) b, (V At, int Ld, long Next) c, int rows, int cols, int red, int parts)
+        public unsafe void Product<T>((ArrayView1D<T, D> At, bool Turned, int Ld, long Next) a, (ArrayView1D<T, D> At, bool Turned, int Ld, long Next) b, (ArrayView1D<T, D> At, int Ld, long Next) c, int rows, int cols, int red, int parts) where T : unmanaged
         {
             _backend.Mark("cuBLAS product");
             using var bound = _accelerator.BindScoped();
             float one = 1f, zero = 0f;
-            Native.Blas(Native.cublasGemmStridedBatchedEx(_blas, a.Turned ? 1 : 0, b.Turned ? 1 : 0, rows, cols, red, (nint)(&one), At(a.At), 0, a.Ld, a.Next, At(b.At), 0, b.Ld, b.Next, (nint)(&zero), At(c.At), 0, c.Ld, c.Next, parts, _full ? 68 : 77, 0));
+            Native.Blas(Native.cublasGemmStridedBatchedEx(_blas, a.Turned ? 1 : 0, b.Turned ? 1 : 0, rows, cols, red, (nint)(&one), At(a.At), Kind<T>(), a.Ld, a.Next, At(b.At), Kind<T>(), b.Ld, b.Next, (nint)(&zero), At(c.At), Kind<T>(), c.Ld, c.Next, parts, _full || Kind<T>() == 2 ? 68 : 77, 0));
         }
 
-        public Convolution Plan(Conv2DShape shape, int batch, Side side) => new(this, shape, batch, side);
+        public Convolution Plan<T>(Conv2DShape shape, int batch, Side side) => new(this, shape, batch, side, Kind<T>());
 
         public void Dispose()
         {
@@ -99,19 +104,19 @@ public sealed partial class IlgpuBackend
             /// <summary>Floats that it needs to work in.</summary>
             public long Workspace => Math.Max(1, ((long)_workspace + 3) / 4);
 
-            public unsafe Convolution(NvidiaCalls calls, Conv2DShape s, int batch, Side side)
+            public unsafe Convolution(NvidiaCalls calls, Conv2DShape s, int batch, Side side, int kind)
             {
                 (_calls, _side) = (calls, side);
                 using var bound = calls._accelerator.BindScoped();
                 Native.Dnn(Native.cudnnCreateTensorDescriptor(out _x));
-                Native.Dnn(Native.cudnnSetTensor4dDescriptor(_x, 0, 0, batch, s.InC, s.InH, s.InW));
+                Native.Dnn(Native.cudnnSetTensor4dDescriptor(_x, 0, kind, batch, s.InC, s.InH, s.InW));
                 Native.Dnn(Native.cudnnCreateTensorDescriptor(out _y));
-                Native.Dnn(Native.cudnnSetTensor4dDescriptor(_y, 0, 0, batch, s.OutC, s.OutH, s.OutW));
+                Native.Dnn(Native.cudnnSetTensor4dDescriptor(_y, 0, kind, batch, s.OutC, s.OutH, s.OutW));
                 Native.Dnn(Native.cudnnCreateFilterDescriptor(out _weight));
-                Native.Dnn(Native.cudnnSetFilter4dDescriptor(_weight, 0, 0, s.OutC, s.InC, s.KH, s.KW));
+                Native.Dnn(Native.cudnnSetFilter4dDescriptor(_weight, kind, 0, s.OutC, s.InC, s.KH, s.KW));
                 Native.Dnn(Native.cudnnCreateConvolutionDescriptor(out _convolution));
                 Native.Dnn(Native.cudnnSetConvolutionNdDescriptor(_convolution, 2, [s.PadH, s.PadW], [s.StrideH, s.StrideW], [s.DilationH, s.DilationW], 1, 0));
-                Native.Dnn(Native.cudnnSetConvolutionMathType(_convolution, calls._full ? 3 : 0));
+                Native.Dnn(Native.cudnnSetConvolutionMathType(_convolution, kind == 2 ? 1 : calls._full ? 3 : 0));
 
                 // cuDNN 9 writes 48 bytes here, more than the fields that its documentation shows; too little room corrupts memory silently.
                 byte* answer = stackalloc byte[1024];
@@ -133,7 +138,7 @@ public sealed partial class IlgpuBackend
             }
 
             /// <summary>Writes the one of the three that it was made for.</summary>
-            public unsafe void Run(V x, V weight, V y, V work)
+            public unsafe void Run<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> weight, ArrayView1D<T, D> y, V work) where T : unmanaged
             {
                 _calls._backend.Mark(_side switch { Side.Output => "cuDNN output", Side.Input => "cuDNN input gradient", _ => "cuDNN weight gradient" });
                 using var bound = _calls._accelerator.BindScoped();

@@ -36,37 +36,39 @@ public class NvidiaLibrariesTests
     }
 
     [LibrariesTheory]
-    [InlineData(true, 1e-4)]
-    [InlineData(false, 1e-2)]
-    public void The_whole_U_Net_has_the_same_gradients(bool full, double tolerance)
+    [InlineData(true, false, 1e-4)]
+    [InlineData(false, false, 1e-2)]
+    [InlineData(false, true, 3e-2)]
+    public void The_whole_U_Net_has_the_same_gradients(bool full, bool half, double tolerance)
     {
         var net = new SplitterNet(new(), new Xoshiro256StarStar(3));
         var (loss, inputs) = net.Record();
         var (output, use) = net.RecordUse();
-        Compare(loss, inputs, net.Parameters(), full, tolerance, output, use);
+        Compare(loss, inputs, net.Parameters(), full, half, tolerance, output, use);
     }
 
     /// <summary>What the U-Net has not: a stride in one direction, padding that differs, and gaps.</summary>
     [LibrariesTheory]
-    [InlineData(true, 1e-4)]
-    [InlineData(false, 1e-2)]
-    public void Convolutions_of_all_kinds_have_the_same_gradients(bool full, double tolerance)
+    [InlineData(true, false, 1e-4)]
+    [InlineData(false, false, 1e-2)]
+    [InlineData(false, true, 3e-2)]
+    public void Convolutions_of_all_kinds_have_the_same_gradients(bool full, bool half, double tolerance)
     {
         var rng = new Xoshiro256StarStar(4);
         var (a, b, c) = (new Conv2DLayer(new(2, 8, 24, 6, 3, 9, 1, 3, 1, 3), rng), new Conv2DLayer(new(6, 8, 8, 5, 3, 3, 1, 1, 2, 2, 2, 2), rng), new ConvTranspose2DLayer(new(5, 8, 8, 3, 4, 4, 2, 2, 1, 1), rng));
         Tensor[] inputs = [Tensor.Zeros(1, 2 * 8 * 24), Tensor.Zeros(1, 3 * 16 * 16), Tensor.Zeros(1, 3 * 16 * 16)];
         var output = c.Forward(b.Forward(a.Forward(inputs[0]).Relu()).Tanh());
-        Compare(output.SquaredLoss(inputs[1], inputs[2]), inputs, [.. a.Parameters(), .. b.Parameters(), .. c.Parameters()], full, tolerance, output, [inputs[0]]);
+        Compare(output.SquaredLoss(inputs[1], inputs[2]), inputs, [.. a.Parameters(), .. b.Parameters(), .. c.Parameters()], full, half, tolerance, output, [inputs[0]]);
     }
 
-    private static void Compare(Tensor loss, Tensor[] inputs, IEnumerable<Tensor> parameters, bool full, double tolerance, Tensor output, Tensor[] use)
+    private static void Compare(Tensor loss, Tensor[] inputs, IEnumerable<Tensor> parameters, bool full, bool half, double tolerance, Tensor output, Tensor[] use)
     {
         const int n = 3;
         Tensor[] weights = [.. parameters];
         using var backend = new IlgpuBackend();
         float[][] batch = [.. inputs.Select((input, i) => Noise(n * input.Length, i))];
         using var ours = new DeviceGraphTrainer(backend, loss, inputs, weights, [], n, new());
-        using var theirs = new DeviceGraphTrainer(backend, loss, inputs, weights, [], n, new(Libraries: new(Folder!, full)));
+        using var theirs = new DeviceGraphTrainer(backend, loss, inputs, weights, [], n, new(Libraries: new(Folder!, full), HalfPrecision: half));
         var (expected, got) = (ours.DebugGradients(batch), theirs.DebugGradients(batch));
         Assert.Equal(expected.Loss, got.Loss, tolerance * 10);
         for (int i = 0; i < weights.Length; i++) ConvGoldenTests.Close(expected.Gradients[i], got.Gradients[i], tolerance, $"parameter {i}");

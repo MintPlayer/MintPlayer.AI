@@ -5,7 +5,7 @@ using MintPlayer.AI.ReinforcementLearning.Ilgpu;
 using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>
-/// <c>graph-bench [note|splitter|memory] [folder of NVIDIA's libraries] [full]</c>: a training step on the graphics card, in time, in
+/// <c>graph-bench [note|splitter|memory] [folder of NVIDIA's libraries, or -] [full] [half]</c>: a training step on the graphics card, in time, in
 /// memory and per kernel. Run it with nothing else on the card.
 /// </summary>
 internal static class GraphBench
@@ -15,7 +15,7 @@ internal static class GraphBench
     public static void Run(string[] args)
     {
         string what = args.FirstOrDefault() ?? "";
-        var options = new DeviceTrainingOptions(ClipNorm: 1f, AverageDecay: 0.999f, Libraries: args.Length > 1 ? new(args[1], args.Contains("full")) : null);
+        var options = new DeviceTrainingOptions(ClipNorm: 1f, AverageDecay: 0.999f, Libraries: args.Length > 1 && args[1] != "-" ? new(args[1], args.Contains("full")) : null, HalfPrecision: args.Contains("half"));
         if (what is "memory")
         {
             Memory();
