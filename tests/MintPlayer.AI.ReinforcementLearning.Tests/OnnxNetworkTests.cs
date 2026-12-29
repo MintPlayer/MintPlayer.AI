@@ -40,6 +40,16 @@ public class OnnxNetworkTests
     }
 
     [Fact]
+    public void The_engine_of_the_browser_gives_the_same_output()
+    {
+        var (net, golden) = Net(trained: true);
+        using var file = new MemoryStream();
+        NoteNetTraining.Onnx(net).Write(file, "notes");
+        var output = OnnxRun.Run(file.ToArray(), ("input", ConvGoldenTests.Floats(golden, "evalX"), [NoteNetShape.Harmonics, net.Shape.Frames, net.Shape.Bins]));
+        ConvGoldenTests.Close(Answer(net, golden), output, 1e-5, "output");
+    }
+
+    [Fact]
     public void Reads_its_own_file_to_the_last_bit()
     {
         var (trained, golden) = Net(trained: true);
@@ -90,7 +100,7 @@ public class OnnxNetworkTests
         net.Training = true;
         Assert.Throws<ArgumentException>(() => new OnnxNetwork(net.Forward(input), input, shape, named));
         net.Training = false;
-        Assert.Throws<NotSupportedException>(() => new OnnxNetwork(net.Forward(input).Tanh(), input, shape, named));
+        Assert.Throws<NotSupportedException>(() => new OnnxNetwork(net.Forward(input).Square(), input, shape, named));
         Assert.Throws<ArgumentException>(() => new OnnxNetwork(net.Forward(input), input, shape, named.Skip(1)));
         Assert.Throws<ArgumentException>(() => new OnnxNetwork(net.Forward(input), input, [1, 2, 3], named));
     }

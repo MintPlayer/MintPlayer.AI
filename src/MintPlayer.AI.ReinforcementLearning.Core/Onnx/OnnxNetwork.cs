@@ -118,9 +118,11 @@ public sealed class OnnxNetwork
             case ReluOp:
                 kind = "Relu";
                 break;
-            default:
+            case AddOp or ChannelOffsetOp:
                 kind = "Add";
                 break;
+            default:
+                throw new NotSupportedException($"There is no ONNX for {tensor.Op}.");
         }
         var node = new ProtoMessage();
         foreach (var input in inputs) node.Text(1, values[input]);

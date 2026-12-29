@@ -6,6 +6,13 @@ using MintPlayer.AI.ReinforcementLearning.Core.Random;
 // M2 spike benchmark (PLAN.md): validate the managed-GEMM assumption before building on it.
 // Targets (PRD §7): ≥ 1,000 Adam steps/sec at batch 64 on a 4→64→64→2 net, single thread.
 
+// graph-hash [cpu]: a fingerprint of what the note network learns, to compare before and after a change.
+if (args is ["graph-hash", .. var rest])
+{
+    GraphHash.Run(cpu: rest is ["cpu"]);
+    return;
+}
+
 Console.WriteLine("MintPlayer.AI.ReinforcementLearning numerics spike benchmark");
 Console.WriteLine($"  hardware-accelerated SIMD: {System.Numerics.Vector.IsHardwareAccelerated}, Vector<float>.Count = {System.Numerics.Vector<float>.Count}");
 Console.WriteLine();

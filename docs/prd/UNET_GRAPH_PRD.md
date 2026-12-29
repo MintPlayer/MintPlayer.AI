@@ -5,7 +5,7 @@
 branch `m77-unet-device-graph` · investigated by a three-agent sweep · builds on
 [`CONV_GRAPH_TRAINER_PRD.md`](CONV_GRAPH_TRAINER_PRD.md) (M76)*
 
-**Status: planned. Nothing here has been built or measured yet.** Numbers marked *(est.)* are calculated. The spikes
+**Status: being built; M77.0 is done.** Numbers marked *(est.)* are calculated. The spikes
 in §6 replace them with measurements. Findings come from reading the code; what was not checked says so.
 
 ## 1. Summary
@@ -183,15 +183,16 @@ divide by the groups.
 |---|---|---|
 | `ConcatChannels` | `Concat`, axis 1 | channels added up |
 | `ConvTranspose2D` | `ConvTranspose` | `strides`, `pads`, `kernel_shape`, own result size |
-| `WidthLinear` | `MatMul`, `Add` | last size W2 |
+| `WidthLinear` | `Transpose` of the weight, `MatMul`, `Add` | last size W2 |
 | `Mul`, `Sigmoid`, `Tanh` | the same name | nothing |
-| `GroupNorm` | `Reshape`, `InstanceNormalization`, `Reshape`, `Mul`, `Add` | 64-bit integers for the sizes `[0, G, -1]` and `[0, C, H, W]`; scale 1 and bias 0 of `[G]` |
+| `GroupNorm` | `Reshape`, `InstanceNormalization`, `Reshape`, then `Unsqueeze` of the scale and `Mul`, the same of the shift and `Add` | 64-bit integers for the sizes `[0, G, -1]` and `[0, C, H, W]`; scale 1 and bias 0 of `[G]` |
 
 `Node` becomes a function that may write several nodes. Losses are never exported.
 
-**Reading weights from PyTorch** works by name. PyTorch may write a `Linear` as a `MatMul` with a generated name and the
-weight turned, and I did not check how it names the scale of a `GroupNorm`. Our own files must read back; reading
-PyTorch's for these two layers is tried in S1 and otherwise documented as a limit.
+**Weights go both ways between PyTorch and this library** (S1). Exported as for the note network, PyTorch keeps the names
+and its own sizes: `[C]` for the scale and shift of a GroupNorm, `[W2, W]` for a `Linear`. It adds an `Unsqueeze` or a
+`Transpose` behind them. We write the same, so the weights have the same name and size in both files. The weight of
+`WidthLinear` is therefore turned in the file, as that of a convolution is.
 
 ### 4.9 Several batches in one step (#81)
 
@@ -368,4 +369,9 @@ would refuse the checkpoints of the note network that exist now.
 
 ## 10. Results of the spikes
 
-*To be filled in.*
+| | Result | So |
+|---|---|---|
+| **S1** (2026-12-29) | ONNX Runtime 1.31.1 runs the file of the small note network in the test project and gives our output (relative difference below 1e-5). The planned nodes of GroupNorm, written by hand, differ from PyTorch by 4.8e-7 in ONNX's evaluator and in ONNX Runtime 1.32.0. PyTorch 2.11 keeps the names of all weights; only sizes and the direction of a `Linear` need a node | D2 holds, and `Read` can take the new layers from PyTorch too |
+
+**The guard of M77.0:** `graph-hash cpu` in the Bench tool gave the same hash twice on the code of `master`. The hash on
+the card is made as soon as the card is free, from the commit of M77.0, before the graph changes.

@@ -181,7 +181,7 @@ public class DeviceGraphTrainerTests
         DeviceGraphTrainer Make(Tensor output, Tensor[] parameters) => new(backend, output.BceWithLogits(inputs[1], inputs[2]), inputs, parameters, [], 1, new());
 
         var plain = inputs[0].Conv1x1(weight, bias, 2, 2);
-        Assert.Contains("does not describe itself", Assert.Throws<NotSupportedException>(() => Make(plain.Tanh(), [weight, bias])).Message);
+        Assert.Contains("does not describe itself", Assert.Throws<NotSupportedException>(() => Make(plain.Square(), [weight, bias])).Message);
         Assert.Contains("missing from the list", Assert.Throws<ArgumentException>(() => Make(plain, [weight])).Message);
         Assert.Contains("two places", Assert.Throws<NotSupportedException>(() => Make(plain.Conv1x1(weight, bias, 2, 2), [weight, bias])).Message);
         using var fine = Make(plain, [weight, bias]);

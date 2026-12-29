@@ -233,6 +233,7 @@ public sealed unsafe class ManagedBackend : IComputeBackend
             case UnaryOp.Exp: TensorPrimitives.Exp(x, y); break;
             case UnaryOp.Log: TensorPrimitives.Log(x, y); break;
             case UnaryOp.Square: TensorPrimitives.Multiply(x, x, y); break;
+            default: throw new ArgumentOutOfRangeException(nameof(op), op, null);
         }
     }
 
@@ -245,6 +246,7 @@ public sealed unsafe class ManagedBackend : IComputeBackend
             case UnaryOp.Exp: for (int i = 0; i < x.Length; i++) dx[i] += y[i] * dy[i]; break;
             case UnaryOp.Log: for (int i = 0; i < x.Length; i++) dx[i] += dy[i] / x[i]; break;
             case UnaryOp.Square: for (int i = 0; i < x.Length; i++) dx[i] += 2f * x[i] * dy[i]; break;
+            default: throw new ArgumentOutOfRangeException(nameof(op), op, null);
         }
     }
 
