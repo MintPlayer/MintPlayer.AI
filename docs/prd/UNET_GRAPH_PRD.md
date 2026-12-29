@@ -22,11 +22,11 @@ answer is a mask. The eight issues are what `DeviceGraphTrainer` lacks for that:
 | #79 | L1 and squared loss, weighted sum of losses | medium | |
 | #80 | `GroupNorm` | medium | |
 | #81 | Gradients of several small batches in one step | small | #80 to be useful |
-| #82 | Profile; perhaps half precision | **unknown** | all the others, for the U-Net profile |
+| #82 | Profile; NVIDIA's libraries, half precision | **unknown** | all the others, for the U-Net profile |
 
 - **Every operation goes through the same five places** (§4.1). The work is mostly repetition of a known pattern.
-- **#82 is the only real risk.** Its measurements are always delivered. Half precision is built only if spike S7 passes
-  the limit in D1.
+- **#82 is the only real risk.** The aim is PyTorch's speed. Its fast kernels are NVIDIA's closed libraries, which C# can
+  call too (§4.10). The measurements are always delivered; each way is built only if S7 shows that it pays (D1).
 - **The note network must give exactly what it gives now**, to the last bit, on the same machine (§7).
 
 ## 2. The network that proves it
@@ -194,19 +194,46 @@ The buffers are made at the first call with more than one batch. **One batch tak
 BatchNorm's statistics move K times; the documentation of the method says so, and that K small batches cannot equal a
 large one then.
 
-### 4.10 Speed (#82)
+### 4.10 Speed (#82): as fast as PyTorch
 
-- **Profile:** `DeviceTrainingOptions.Profile`, off by default. It turns on ILGPU's profiling and marks **each kernel
-  launch**, not each step of the list, because one step launches up to seven kernels. Launches already pass through
-  `Kernel(key, …)`, so the key can be the label. Result: time and count per kernel.
-- **Half precision**, only if D1 is met: intermediate results in 16 bits, sums inside a kernel in 32; weights, gradients
-  of weights, moments and statistics in 32. The loss is scaled, and a step with a gradient that is not finite is skipped
-  and lowers the scale. An option, off by default.
-- **What it would touch is large:** all memory of the graph is one block of 32-bit floats, and every kernel takes views
-  of that type. So nothing is prepared for it beforehand.
-- **What is known of ILGPU 1.5.3**, from its decompiled code: `Half` adds and multiplies with native 16-bit instructions
-  on this card. It has no access to the packed 16-bit or tensor-core instructions that make PyTorch fast, as far as
-  found. **So expect a gain from less memory traffic, not from faster arithmetic**, and do not expect PyTorch's 0.29 s.
+**The owner's aim (2026-12-29): a speed similar to PyTorch's.** Research of the same day, from the source of PyTorch and
+of ILGPU 1.5.3 (shallow clones in `C:\Repos`), NVIDIA's documentation and reviews. *Nothing was timed: the card was busy.*
+
+**PyTorch has no fast convolution kernels of its own to copy.** For these layers it calls NVIDIA's closed libraries: cuDNN
+for convolutions (`cudnnConvolutionForward`, `…BackwardData`, `…BackwardFilter` in `native/cudnn/Conv_v7.cpp`), cuBLAS for
+matrix products. These use the tensor cores of the card. Those are out of reach of an ordinary ILGPU kernel:
+
+| Way to multiply | Rate on this generation, against ordinary 32-bit |
+|---|---|
+| 16-bit in ordinary cores | 1x: no faster ([Wccftech's table of the RTX 3080](https://wccftech.com/review/nvidia-geforce-rtx-3080-10-gb-ampere-graphics-card-review/2/)) |
+| Tensor cores, 16-bit with sums in 32 | 2x (the same table) |
+| Tensor cores, 16-bit with sums in 16 | 4x ([AnandTech](https://www.anandtech.com/show/16057), the same table) |
+
+**But 16 bits is not the first problem.** The 1x1 layer runs 6.2 thousand million operations in 2.7 ms, about 2.3
+TFLOP/s. The card can do about 10.9 in 32 bits *(est., 3,840 cores at 1.4 GHz)*. So **our own product reaches about a fifth
+of what the card can do in the precision we already use.**
+
+**Three ways, in the order in which they are tried:**
+
+| | Way | For | Known |
+|---|---|---|---|
+| **A** | **cuBLAS** for matrix products | 1x1 and `WidthLinear`, about 200 of the 648 ms | It takes memory and a stream that exist already. ILGPU.Algorithms, which we use since M76, has bindings, `Hgemm` included. The CUDA 13.1 toolkit on the owner's computer has the library (`cublas64_13.dll`); whether ILGPU 1.5.3 finds that version is not checked, and a binding of our own is a few lines. 32 and 16 bits |
+| **B** | **cuDNN** for convolutions, called from C# | 3x3, 3x9, transposed and depthwise, about 300 ms | It is a C library, so C# can call it. The owner's PyTorch installs have version 9; the toolkit does not. It is large: about 1 GB of files |
+| **C** | Better kernels of our own | whatever is left, and every computer without those libraries | ILGPU allows inline assembly (`CudaAsm.EmitRef`), so packed 16-bit instructions are possible. By the table that brings no more arithmetic than 32 bits |
+
+**A alone cannot reach PyTorch:** if the 1x1 layers became free, 448 ms would remain, against 290. Depthwise, the sums and
+the rest have to become faster too, so B or C is needed as well.
+
+- **Optional, and off by default.** The libraries are looked for at run time. Without them, or on another make of card, our
+  own kernels run as they do now. With them the last digits differ, so the bitwise guard of §7 holds for the default.
+- **NVIDIA's files do not go in our packages.** The licence of cuDNN allows distribution only as part of an application
+  that meets its conditions, and forbids use that would put it under an open-source licence (clause 2.5,
+  [licence](https://docs.nvidia.com/cudnn/reference/eula)). The user installs them, or points to those of PyTorch.
+- **Half precision** follows with A and B, because their gain is there: intermediate results in 16 bits; weights, their
+  gradients, moments and statistics in 32. The loss is scaled, and a step with a gradient that is not finite is skipped
+  and lowers the scale. It touches much: the memory of the graph is one block of 32-bit floats. It also halves the memory.
+- **Profile first**, still: `DeviceTrainingOptions.Profile`, off by default. It marks **each kernel launch**, because one
+  step of the list launches up to seven. Launches pass through `Kernel(key, …)`, so the key can be the label.
 
 ## 5. Decisions
 
@@ -214,16 +241,16 @@ Defaults that the plan follows unless the owner says otherwise.
 
 | | Question | Default, and why |
 |---|---|---|
-| **D1** | When does half precision pay? | If S7 predicts a step that is **at least 20% shorter** for the note network or the U-Net. Below that, the extra option and the loss scaling cost more than they bring. Then item 4 of #82: improve the slowest kernel, **one** kernel |
+| **D1** | When is the speed good enough? | When a step of the note network takes **at most 1.25 times PyTorch's**, measured one after the other on the same cool card, both in the same precision. Each of the ways of §4.10 is built only if S7 predicts that it makes the step at least 20% shorter |
 | **D2** | How is an ONNX file run in a test? | `Microsoft.ML.OnnxRuntime` as a dependency of the **test project only**. It is what the browser uses as well, so it tests the real thing. The published packages stay free of it. S1 confirms |
-| **D3** | Where does the half precision check of the note network run? | In a local MintPlayer.Spark checkout that points to this branch's projects, by hand, without a commit there. Only if half precision is built |
+| **D3** | Where does the check of the note network's 500 steps run? | In a local MintPlayer.Spark checkout that points to this branch's projects, by hand, without a commit there. Only if half precision is built |
 | **D4** | Is an operation to cut channels apart added? | No, no issue asks for it, and one head per part does without (§2) |
 | **D5** | Several inputs in ONNX and in `CreateForward`? | No. The mix is both the input and the factor of the mask, so one is enough. **If the splitter gets one picture and masks another** (for example loudness in, complex numbers masked), the mask can be the output and the product is left to the caller |
 
 ## 6. Spikes
 
 Throwaway code stays out of the pull request; the results go in §10. **S2, S3, S4, S6 and S7 need the RTX 3060 to
-themselves**, so ask the owner before each session on the card. S1 and S5 need no card.
+themselves**: look first whether another job is using it. S1 and S5 need no card.
 
 | | Question | Method | Decides |
 |---|---|---|---|
@@ -233,7 +260,13 @@ themselves**, so ask the owner before each session on the card. S1 and S5 need n
 | **S4** | Are the sums of GroupNorm exact enough, and how long do they take? | 1 group over 32x256x512 (4 million numbers per sum) against 64-bit sums; time against BatchNorm | Two steps or three. **Limit: relative error 1e-5** |
 | **S5** | What fits in 6 GB? | `IntermediateBytes` of the full `SplitterNet` for several C, depths and batches. The planner knows this before it allocates | The size used in S6; whether batches of 2 to 6 are the right guess |
 | **S6** | Where does the time go? | The profiler of §4.10 on the note network and on `SplitterNet`; also the step time with profiling on against off | Item 1 of #82; which kernels S7 and item 4 look at |
-| **S7** | Does `Half` work, and is it faster? (S6 of M76) | First whether an `ArrayView<Half>` works as plain storage. Then the 1x1 product and one 3x3 product, forward and both gradients: 32-bit; 16-bit storage with 32-bit sums; all 16-bit. Combine with the shares of S6 into a predicted step | D1. **The loss scaling is not built before this** |
+| **S7a** | How fast is cuBLAS? | The 1x1 product and `WidthLinear`, forward and both gradients, in 32 and 16 bits, on ILGPU's memory and stream, beside our kernels | Way A |
+| **S7b** | How fast is cuDNN, called from C#? | 3x3, 3x9, depthwise 5x5 and 1x49, and 2x2 transposed, forward and both gradients, 32 and 16 bits, with the files of a PyTorch install | Way B |
+| **S7c** | What does PyTorch take per layer? | The same layers and the whole note network in PyTorch, 32 and 16 bits, on the same day | The aim of D1, and which layers are behind |
+| **S7d** | Does `Half` work as storage in an ILGPU kernel, and is it faster? (S6 of M76) | The 1x1 and one 3x3 product with 16-bit storage and 32-bit sums | Whether half precision also makes sense without the libraries |
+
+**The spikes on the card wait** until the practice songs of the splitter are split: that job was using the whole card on
+2026-12-29, and timings beside it would be worthless.
 
 S2 to S4 run together with their milestone, because their kernels are the spike. **When to stop and ask:** if S2 misses
 its limit with a direct kernel as well, or if S5 says that no useful splitter fits at batch 2.
@@ -278,7 +311,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.7** | `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #75–#80 | S5 |
 | **M77.8** | Several batches in one step | #81 | |
 | **M77.9** | The profiler, and the profile of both networks | #82.1 | S6 |
-| **M77.10** | S7, then half precision **or** the slowest kernel (D1) | #82.2–4 | S7 |
+| **M77.10** | S7, then cuBLAS, cuDNN, half precision or better kernels, as far as D1 asks | #82.2–4 | S7a–d |
 | **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
 M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all. **If M77.10 turns out large, everything
