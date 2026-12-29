@@ -3792,3 +3792,9 @@ the first checkpoint after a resume writes a real rung, so a store repairs itsel
 - **Stop and ask** above 5 s per training step (D8). Measured: 0.65 s, where PyTorch takes about 0.3 s in half precision.
 - **Trained and tested** (PRD §11): 25,000 steps from nothing. F within 50 ms on twelve songs 63.7, against 47.5 for Basic Pitch and 62.1 for the PyTorch network; ahead of Basic Pitch on chords and singing too, behind it on guitar melodies (76.6 against 84.4).
 - **Also in here:** Polyglot 0.12.0, and the workarounds for older versions removed.
+
+## M77 — Everything a U-Net needs to train on the card  *(2026-12-29; branch `m77-unet-device-graph`; issues #75–#82, one PR; see `UNET_GRAPH_PRD.md`)* 📋 planned
+
+- **Goal:** `DeviceGraphTrainer` can train the music splitter of Mintbeats, a U-Net that answers with a mask, and write it as ONNX. The note network keeps giving exactly what it gives now.
+- **Spikes:** S1 run ONNX files in the tests · S2 transposed convolution with exchanged layouts · S3 cost of `WidthLinear` · S4 exactness of the GroupNorm sums · S5 what fits in 6 GB · S6 profile per kernel · S7 half precision (S6 of M76).
+- **M77.0** guards · **M77.1** `ConcatChannels` (#75) · **M77.2** `ConvTranspose2D` (#76) · **M77.3** `Mul`, `Sigmoid`, `Tanh` (#78) · **M77.4** `WidthLinear` (#77) · **M77.5** `GroupNorm` (#80) · **M77.6** L1, squared loss, sum of losses (#79) · **M77.7** the whole test network · **M77.8** several batches in one step (#81) · **M77.9** profiler (#82) · **M77.10** half precision only if S7 predicts a step at least 20% shorter, otherwise the slowest kernel (#82) · **M77.11** checks on the card and docs.

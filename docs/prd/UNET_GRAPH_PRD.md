@@ -1,0 +1,303 @@
+# PRD: everything a U-Net needs to train on the card (M77)
+
+*2026-12-29 · issues [#75](https://github.com/MintPlayer/MintPlayer.AI/issues/75) to
+[#82](https://github.com/MintPlayer/MintPlayer.AI/issues/82), delivered in **one pull request** ·
+branch `m77-unet-device-graph` · investigated by a three-agent sweep · builds on
+[`CONV_GRAPH_TRAINER_PRD.md`](CONV_GRAPH_TRAINER_PRD.md) (M76)*
+
+**Status: planned. Nothing here has been built or measured yet.** Numbers marked *(est.)* are calculated. The spikes
+in §6 replace them with measurements. Findings come from reading the code; what was not checked says so.
+
+## 1. Summary
+
+Mintbeats will train a network that splits music into voice, bass, drums and the rest. The network is a U-Net whose
+answer is a mask. The eight issues are what `DeviceGraphTrainer` lacks for that:
+
+| Issue | What | Size | Depends on |
+|---|---|---|---|
+| #75 | `ConcatChannels` | small | |
+| #76 | `ConvTranspose2D` | medium | |
+| #77 | `WidthLinear`: connects all frequencies of one moment | medium | |
+| #78 | `Mul`, `Sigmoid`, `Tanh` | small | |
+| #79 | L1 and squared loss, weighted sum of losses | medium | |
+| #80 | `GroupNorm` | medium | |
+| #81 | Gradients of several small batches in one step | small | #80 to be useful |
+| #82 | Profile; perhaps half precision | **unknown** | all the others, for the U-Net profile |
+
+- **Every operation goes through the same five places** (§4.1). The work is mostly repetition of a known pattern.
+- **#82 is the only real risk.** Its measurements are always delivered. Half precision is built only if spike S7 passes
+  the limit in D1.
+- **The note network must give exactly what it gives now**, to the last bit, on the same machine (§7).
+
+## 2. The network that proves it
+
+The issues ask for several "small U-Nets". There will be **one**, `SplitterNet`, next to `NoteNet` in the test project.
+It uses every new operation, and its full-size version serves the profile (S6) and the memory plan (S5).
+
+```
+x [N, 2, H, W]                                          the mix; also the second factor of every mask
+Conv 2->C  3x3                     GroupNorm  ReLU  --------------.  skip
+Conv C->2C 2x2 stride 2            GroupNorm  ReLU                |
+x + WidthLinear(W/2 -> B -> W/2)   GroupNorm  ReLU                |
+ConvTranspose 2C->C 2x2 stride 2   GroupNorm  ReLU                |
+ConcatChannels(up, skip)  2C  <-----------------------------------'
+Conv 2C->C 3x3                     GroupNorm  Tanh  *  Sigmoid gate     Mul of two results
+per part p:  Conv1x1 C->2, Sigmoid, Mul with x                          Mul with an input
+loss = sum of L1(part p) + factor * SquaredLoss(sum of the parts)
+```
+
+**One head per part, on purpose.** The error for the sum of all parts needs that sum inside the graph. No issue asks for
+an operation that cuts channels apart, so with all parts in one result it could not be formed. Separate heads need only
+`Add`. For ONNX, which has one output here, `ConcatChannels` puts the parts together at the end.
+
+Full size for the measurements: H = 256, W = 512, batch 4. C and the depth follow from S5.
+
+## 3. What the code says today
+
+G = `IlgpuBackend.Graph.cs`, D = `DeviceGraph.cs`, T = `DeviceGraphTrainer.cs`.
+
+| Finding | Where | Consequence |
+|---|---|---|
+| **The hint of #76 is right except for the bias.** `ConvInputLayout` never adds one; `ConvForwardLayout` always does | G:119, G:70 | As forward pass the first lacks the bias. As input gradient the second would add a wrong one and may read past its end. Both need a switch |
+| **The hint of #77 is right except for the bias.** `StridedLayout` fits all three products, but its bias is per row and this one is per column | G:41 | The bias is a step of its own (§4.4) |
+| `NormBackward` uses one index for gamma and for the variance | G:384 | Not usable for GroupNorm as it is: there gamma is per channel and the variance per example and group (§4.6) |
+| `RowsOf` divides a sum depending on the batch size | D:445 | Rounding would differ between batch sizes. GroupNorm must not use it that way, because #80 asks that an example does not depend on its batch |
+| A loss writes its gradient with `_grads[x] = …`, not with `Give` | D:247 | **With two losses on one prediction the second would silently erase the first** |
+| A loss must be the root, and there is one `Loss` slot | D:236, D:70, T:117 | §4.7 |
+| `Allocate` refuses a result that does not divide by the recorded batch | D:90 | A sum of losses has length 1 and must not go through it when recorded with a larger batch |
+| `Forward` releases only `Parents[0]`; operations with two data inputs release the other themselves | D:314, D:257 | `Mul` and `ConcatChannels` must do the same |
+| Gradients are overwritten, never cleared, and a parameter is used in one place | G:226, D:212 | The sum of #81 needs its own buffer, as the issue suspected |
+| An operation on inputs alone is not recorded | `Tensor.cs:134` | `Mul(x, y)` of two inputs is refused by the graph. Correct, but the message should say why |
+| ONNX: sizes come from the first parent; one node per operation; numbers are floats only; one input, one output | `OnnxNetwork.cs:84-90,140-148` | §4.8 |
+| In ONNX `Node`, an operation without a case is written as **`Add`** | `OnnxNetwork.cs:121` | Becomes an exception |
+| The switches of `UnaryOp` have no default | `IComputeBackend.cs:229-248` | A forgotten case would silently do nothing. They get a default that throws |
+| The names `t{values.Count}` in a file are fixed by a byte-for-byte test | `OnnxNetworkTests.cs:39` | Extra nodes and values get names derived from their tensor, without counting along |
+| Two tests use `Tanh` as **the** operation that is refused | `OnnxNetworkTests.cs:93`, `DeviceGraphTrainerTests` | They change to one that stays refused (`Square`) |
+| **Nothing here runs an ONNX file.** `Read` reads weights; evaluation is a Python script made for the note network, not run in CI | `tools/onnx_goldens.py` | "The same output from its ONNX file" (#75, #76, #77) cannot be tested today. S1, D2 |
+| CI runs the graph on ILGPU's CPU accelerator, never on a card | `DeviceGraphTrainerTests.cs:16` | "The card matches the CPU" is checked by hand with `MINTPLAYER_TEST_GPU=1` |
+| **The bench and the training of the note network moved to MintPlayer.Spark** | `libs/music/note-hearing/MintPlayer.NoteHearing.Training` | #82's "same loss after 500 steps" cannot run from this repository alone (D3) |
+
+## 4. Design
+
+### 4.1 The five places of an operation
+
+1. **CPU:** the method on `Tensor` with its gradient, in `TensorImageOps.cs` (or `TensorOps.cs` for `Mul`).
+2. **Description:** a `sealed record … : TensorOp`, given to `MakeResult`.
+3. **Card:** `Count` (who reads what, until when), `Forward` and `Backward` in `DeviceGraph`, kernels in the partial
+   `IlgpuBackend`, because coverage skips only that class.
+4. **ONNX:** weights and their names, the size of the result, the node or nodes.
+5. **Tests:** finite differences, a PyTorch fixture where asked, graph against autograd, ONNX.
+
+A layer is added where there are weights: `ConvTranspose2DLayer`, `WidthLinearLayer`, `GroupNorm`.
+
+### 4.2 `ConcatChannels` (#75)
+
+`ConcatOp(ChannelsA, ChannelsB, Height, Width)`. One new kernel copies a block per example from one spacing to another.
+It runs twice forward and twice backward. Nothing is read in the backward pass, so both inputs are free at once.
+`x.ConcatChannels(x)` works, because `Give` adds.
+
+### 4.3 `ConvTranspose2D` (#76)
+
+- **`ConvTranspose2DShape`** is a type of its own, because `Conv2DShape.OutH` is the formula of the ordinary convolution.
+  Its `Mirror` is the ordinary convolution that goes the other way: from the large picture to the small one.
+- **Weight `[out·kH·kW, in]`**, which is what the mirror has. Transposed, that is ONNX's and PyTorch's
+  `[in, out, kH, kW]`, so the existing `turned` handling in `OnnxNetwork` fits.
+- **CPU:** im2col and its inverse as in `Conv2D`, with the roles exchanged.
+- **Card**, all with the geometry of the mirror:
+
+| | Kernel | Change |
+|---|---|---|
+| Forward | `ConvInputLayout` | optional bias, per row |
+| Input gradient | `ConvForwardLayout` | bias off |
+| Weight gradient | `ConvWeightLayout`, input and gradient exchanged | none |
+| Bias gradient | `SumRows` and `SumChannels` over the **large** picture | sizes |
+
+- **First weights** as PyTorch: uniform within ±1/√(out·kH·kW). PyTorch counts the *outputs* here, unlike for `Conv2D`.
+- 4x4 with stride 2 and padding 1 gives exactly twice the size, as does 2x2 with stride 2.
+
+### 4.4 `WidthLinear` (#77)
+
+`WidthLinearOp(Channels, Height, Width, OutWidth)`, weight `[W, W2]`, bias `[W2]`. All three products use
+`StridedLayout` with one part per example and `C·H` rows; the weight gradient is cut in pieces and added up with
+`SumParts`, as for 1x1.
+
+- **Bias forward:** `AddOffset` fits as it is (height `C·H`, one channel). S3 compares that with a layout that adds the
+  bias per column, which saves a pass over memory.
+- **Bias gradient:** `OffsetBackward` fits too, but with W2 = 64 it keeps only 64 threads busy, each adding up `N·C·H`
+  numbers one by one. S3 decides whether it needs a sum in two steps.
+- One product is about 1.07 thousand million multiplications for the sizes in the issue, so a step is three times that,
+  **about 3 ms** at the rate M76 assumed *(est.)*.
+
+### 4.5 `Mul`, `Sigmoid`, `Tanh` (#78)
+
+- `Sigmoid` joins `UnaryOp`. Both activations read **their own result** in the backward pass, exactly like `ReluOp`, and
+  change the gradient in place.
+- **`Mul` keeps a side only if the other side needs a gradient.** With the mix as one side, the mask is free right after
+  the forward pass, and the mix gets no gradient and no memory for one.
+- With two gradients, the first is written to a new place **before** the second overwrites `d`. Then `x.Mul(x)` is right
+  without a special case.
+- The kernel `tanh` on CUDA was not tested in M76 (only `exp` and `log`). Checked at the start of M77.3; it can be made
+  from `exp` if needed.
+
+### 4.6 `GroupNorm` (#80)
+
+`GroupNormOp(Groups, Channels, Pixels, Epsilon)`; biased variance, eps 1e-5, as PyTorch. The number of channels must
+divide by the groups.
+
+- **Forward:** the existing kernels, with `N·G` "channels" of `C/G·H·W` pixels, then `ScaleShift` per real channel.
+- **Backward:** the gradients of gamma and beta per channel, as BatchNorm. For the input: multiply by gamma, two sums per
+  example and group, then one new kernel.
+- **Independent of the batch:** `RowsOf` gets the number of images as an argument, and GroupNorm passes 1. The outcome
+  for one example should then be equal to the last bit in any batch.
+- No running statistics, so no `Training` property and nothing in `Buffers()`.
+
+### 4.7 Losses (#79)
+
+- **`L1Loss(target, weights)` and `SquaredLoss(target, weights)`** have the form of `BceWithLogits`: mean over the number
+  of elements, not over the sum of the weights. One op record and one kernel each.
+- **A sum is an operation of its own:** `Tensor.SumLosses((loss, factor), …)` with `LossSumOp(factors)`. An `Add` with a
+  factor would also exist for ordinary results, where the graph would have to refuse it. A sum of losses is only allowed
+  as the root, and only losses go into it.
+- The factor goes into the gradient kernel. The gradient reaches the prediction with `Give`, which fixes the erasing
+  of §3.
+- **Each loss apart:** the losses lie next to each other on the card. `Step` still returns the total. A property
+  `LastLosses` gives the separate values of the last step that read its loss, without a second wait for the card.
+- With one loss, the kernels and their order stay as they are, so the outcome does too.
+- Targets and weights stay ordinary inputs, matched by position. Two losses may share a target.
+
+### 4.8 ONNX
+
+| Operation | Nodes | Needs |
+|---|---|---|
+| `ConcatChannels` | `Concat`, axis 1 | channels added up |
+| `ConvTranspose2D` | `ConvTranspose` | `strides`, `pads`, `kernel_shape`, own result size |
+| `WidthLinear` | `MatMul`, `Add` | last size W2 |
+| `Mul`, `Sigmoid`, `Tanh` | the same name | nothing |
+| `GroupNorm` | `Reshape`, `InstanceNormalization`, `Reshape`, `Mul`, `Add` | 64-bit integers for the sizes `[0, G, -1]` and `[0, C, H, W]`; scale 1 and bias 0 of `[G]` |
+
+`Node` becomes a function that may write several nodes. Losses are never exported.
+
+**Reading weights from PyTorch** works by name. PyTorch may write a `Linear` as a `MatMul` with a generated name and the
+weight turned, and I did not check how it names the scale of a `GroupNorm`. Our own files must read back; reading
+PyTorch's for these two layers is tried in S1 and otherwise documented as a limit.
+
+### 4.9 Several batches in one step (#81)
+
+`Step(IReadOnlyList<IReadOnlyList<float[]>> batches, float learningRate, bool readLoss = true)`. One call instead of
+`Accumulate` and `Update`, so that there is never a half-finished step that a checkpoint would have to hold.
+
+1. For each batch: upload, run, add the gradients to a buffer of their own and the losses to another, both on the card.
+2. Multiply both by 1/K.
+3. Norm, clipping, AdamW, running average and `StepCount`, once.
+
+The buffers are made at the first call with more than one batch. **One batch takes today's path**, with no added work.
+BatchNorm's statistics move K times; the documentation of the method says so, and that K small batches cannot equal a
+large one then.
+
+### 4.10 Speed (#82)
+
+- **Profile:** `DeviceTrainingOptions.Profile`, off by default. It turns on ILGPU's profiling and marks **each kernel
+  launch**, not each step of the list, because one step launches up to seven kernels. Launches already pass through
+  `Kernel(key, …)`, so the key can be the label. Result: time and count per kernel.
+- **Half precision**, only if D1 is met: intermediate results in 16 bits, sums inside a kernel in 32; weights, gradients
+  of weights, moments and statistics in 32. The loss is scaled, and a step with a gradient that is not finite is skipped
+  and lowers the scale. An option, off by default.
+- **What it would touch is large:** all memory of the graph is one block of 32-bit floats, and every kernel takes views
+  of that type. So nothing is prepared for it beforehand.
+- **What is known of ILGPU 1.5.3**, from its decompiled code: `Half` adds and multiplies with native 16-bit instructions
+  on this card. It has no access to the packed 16-bit or tensor-core instructions that make PyTorch fast, as far as
+  found. **So expect a gain from less memory traffic, not from faster arithmetic**, and do not expect PyTorch's 0.29 s.
+
+## 5. Decisions
+
+Defaults that the plan follows unless the owner says otherwise.
+
+| | Question | Default, and why |
+|---|---|---|
+| **D1** | When does half precision pay? | If S7 predicts a step that is **at least 20% shorter** for the note network or the U-Net. Below that, the extra option and the loss scaling cost more than they bring. Then item 4 of #82: improve the slowest kernel, **one** kernel |
+| **D2** | How is an ONNX file run in a test? | `Microsoft.ML.OnnxRuntime` as a dependency of the **test project only**. It is what the browser uses as well, so it tests the real thing. The published packages stay free of it. S1 confirms |
+| **D3** | Where does the half precision check of the note network run? | In a local MintPlayer.Spark checkout that points to this branch's projects, by hand, without a commit there. Only if half precision is built |
+| **D4** | Is an operation to cut channels apart added? | No, no issue asks for it, and one head per part does without (§2) |
+| **D5** | Several inputs in ONNX and in `CreateForward`? | No. The mix is both the input and the factor of the mask, so one is enough. **If the splitter gets one picture and masks another** (for example loudness in, complex numbers masked), the mask can be the output and the product is left to the caller |
+
+## 6. Spikes
+
+Throwaway code stays out of the pull request; the results go in §10. **S2, S3, S4, S6 and S7 need the RTX 3060 to
+themselves**, so ask the owner before each session on the card. S1 and S5 need no card.
+
+| | Question | Method | Decides |
+|---|---|---|---|
+| **S1** | Can the tests run our ONNX files? | OnnxRuntime on today's `note_net_ours.onnx`, against the stored PyTorch output; a hand-written file with the five nodes of GroupNorm. Check the size of the package and that coverage still works. Look at the names PyTorch gives `Linear` and `GroupNorm` | D2; what `Read` can promise |
+| **S2** | Is a transposed convolution fast with the exchanged layouts? | 64→32 channels to 256x512, 2x2 stride 2 and 4x4 stride 2, batch 4: forward and both gradients, beside the ordinary convolution of the same sizes | Keep the layouts, or a direct kernel. **Limit: twice the time of its mirror** |
+| **S3** | What does `WidthLinear` cost? (asked in #77) | C = 32, H = 256, W = 512, W2 = 64 and back, batch 4. Both ways for the bias, both for its gradient | The bias design; the number for #77 |
+| **S4** | Are the sums of GroupNorm exact enough, and how long do they take? | 1 group over 32x256x512 (4 million numbers per sum) against 64-bit sums; time against BatchNorm | Two steps or three. **Limit: relative error 1e-5** |
+| **S5** | What fits in 6 GB? | `IntermediateBytes` of the full `SplitterNet` for several C, depths and batches. The planner knows this before it allocates | The size used in S6; whether batches of 2 to 6 are the right guess |
+| **S6** | Where does the time go? | The profiler of §4.10 on the note network and on `SplitterNet`; also the step time with profiling on against off | Item 1 of #82; which kernels S7 and item 4 look at |
+| **S7** | Does `Half` work, and is it faster? (S6 of M76) | First whether an `ArrayView<Half>` works as plain storage. Then the 1x1 product and one 3x3 product, forward and both gradients: 32-bit; 16-bit storage with 32-bit sums; all 16-bit. Combine with the shares of S6 into a predicted step | D1. **The loss scaling is not built before this** |
+
+S2 to S4 run together with their milestone, because their kernels are the spike. **When to stop and ask:** if S2 misses
+its limit with a direct kernel as well, or if S5 says that no useful splitter fits at batch 2.
+
+## 7. Tests
+
+- **The note network unchanged.** Before any change to the graph: a command in the Bench tool that trains the
+  full-size `NoteNet` for a few steps on fixed random numbers and prints a hash of all weights. Run on `master` and on
+  the branch, on the CPU accelerator and on the card. A stored hash in CI would not do, because results differ between
+  machines. In CI, the byte-for-byte ONNX test and the PyTorch comparison stay.
+- **Finite differences** per operation; also `x.Mul(x)`, one side without a gradient, `x.ConcatChannels(x)`, and L1 away
+  from 0 (its kink) plus a separate check that the gradient at 0 is 0.
+- **PyTorch fixtures** in a new file, `unet_golden.json`, by a new script. Adding cases to `generate_conv_goldens.py`
+  could shift the random numbers of the existing ones. ConvTranspose with different strides per direction, GroupNorm
+  with 1, 4 and C groups, both losses with weights, and the gradients of the whole `SplitterNet`.
+- **Graph against autograd** for the whole `SplitterNet`, compiled at another batch than recorded, relative norm 1e-4 per
+  parameter as in M76. **With and without buffer reuse: equal to the last bit.**
+- **A result with two readers**, one of them the concatenation; **two losses on one prediction**, the bug of §3.
+- **GroupNorm:** one example alone and in two different batches, compared bitwise, on the CPU and through the graph.
+- **Several batches:** 4 of 2 against 1 of 8 without BatchNorm, within a tolerance; a list with one batch against the old
+  `Step`, bitwise; save and continue in between.
+- **ONNX:** write, run and compare the whole `SplitterNet`; write and read back every kind of weight. `Conv2D` with
+  stride 2 and then `ConvTranspose2D` gives the first size back.
+- **By hand on the card:** all of the above with `MINTPLAYER_TEST_GPU=1`, because CI has no card and its work groups are
+  smaller.
+
+Type-check along the way; the full suite once, at the end.
+
+## 8. Milestones
+
+Each milestone goes through all five places of §4.1 before the next begins. All land in the one pull request.
+
+| | Content | Issue | Spikes |
+|---|---|---|---|
+| **M77.0** | The hash command on `master`'s code; OnnxRuntime in the tests; the defaults that throw in `UnaryOp` and ONNX `Node`; the refusal tests to `Square` | | S1 |
+| **M77.1** | `ConcatChannels` | #75 | |
+| **M77.2** | `ConvTranspose2D` | #76 | S2 |
+| **M77.3** | `Mul`, `Sigmoid`, `Tanh` | #78 | |
+| **M77.4** | `WidthLinear` | #77 | S3 |
+| **M77.5** | `GroupNorm` | #80 | S4 |
+| **M77.6** | L1, squared loss, sum of losses, `LastLosses` | #79 | |
+| **M77.7** | `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #75–#80 | S5 |
+| **M77.8** | Several batches in one step | #81 | |
+| **M77.9** | The profiler, and the profile of both networks | #82.1 | S6 |
+| **M77.10** | S7, then half precision **or** the slowest kernel (D1) | #82.2–4 | S7 |
+| **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
+
+M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all. **If M77.10 turns out large, everything
+before it is complete and useful without it**: the issue itself calls half precision last in order of need.
+
+## 9. Scope
+
+**Out:**
+
+- The splitter itself: its practice material, sound front end, training and scores. That is Mintbeats' work.
+- An operation to cut channels apart (D4); several inputs or outputs in ONNX (D5).
+- Dilation and output padding in `ConvTranspose2D`; recurrent layers and attention.
+- Weight decay that skips normalizations: AdamW treats all parameters alike, as in M76.
+- The chess and cube trainers. They do not use this graph.
+
+**A known limit, not solved here:** a training state recognises its network by the sizes of its weights only
+(`DeviceGraphTrainer.cs:47`). Two networks that differ only in the number of groups look the same. A stricter signature
+would refuse the checkpoints of the note network that exist now.
+
+## 10. Results of the spikes
+
+*To be filled in.*
