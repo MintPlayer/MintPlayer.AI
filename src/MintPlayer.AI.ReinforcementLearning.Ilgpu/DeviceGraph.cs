@@ -466,17 +466,21 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 // if there were one example, so that its outcome does not depend on how many there are.
                 var (gamma, beta, groups, size) = (Weight(node.Parents[1]), Weight(node.Parents[2]), _batch * norm.Groups, norm.Channels / norm.Groups * norm.Pixels);
                 var (width, height) = RowsOf(size, images: 1);
-                Slot normalized = Allocate(node), mean = Allocate(groups), variance = Allocate(groups), rows = Allocate((long)groups * height);
+                Slot normalized = Allocate(node), mean = Allocate(groups), variance = Allocate(groups), first = Allocate(groups), rows = Allocate((long)groups * height);
                 _steps.Add(() =>
                 {
-                    _backend.SumRows(Of(from), Of(from), View(rows), View(rows), width, height, RowSum.Values);
+                    // The mean of millions of numbers that lie far from 0 would lose their small differences, so add up how far they are from one of them.
+                    _backend.FirstOf(Of(from), View(first), size);
+                    _backend.SumRows(Of(from), Of(from), View(first), View(rows), width, height, RowSum.Distance, groups);
                     _backend.SumChannels(View(rows), View(mean), height, 1f / size);
+                    _backend.AddInto(Plain(View(mean)), Plain(View(first)));
                     _backend.SumRows(Of(from), Of(from), View(mean), View(rows), width, height, RowSum.SquaredDistance, groups);
                     _backend.SumChannels(View(rows), View(variance), height, 1f / size);
                     _backend.Normalize(Of(from), View(mean), View(variance), Of(normalized), size, norm.Epsilon);
                     _backend.ScaleShift(Of(normalized), gamma(), beta(), Of(to), norm.Pixels);
                 });
                 Release(rows);
+                Release(first);
                 Release(mean);
                 if (_backward) (_normalized[node], _statistics[node]) = (normalized, (mean, variance));
                 else

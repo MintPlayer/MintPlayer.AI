@@ -320,13 +320,13 @@ public sealed partial class IlgpuBackend
     }
 
     /// <summary>What to take of a row before adding it up.</summary>
-    internal enum RowSum { Values, Squares, Products, SquaredDistance }
+    internal enum RowSum { Values, Squares, Products, SquaredDistance, Distance }
 
     /// <summary>
     /// The first step of adding up: <paramref name="height"/> threads share a block of width · height numbers (an image
     /// of one channel), and each takes every height-th of them. So neighbours read neighbouring numbers, which a card
-    /// fetches at once; a thread with a row of its own takes many times as long. They add x, x², x·y, or
-    /// (x − mean[channel])²; what is not used may be any view. In two steps, a sum of many millions stays exact enough in 32 bits.
+    /// fetches at once; a thread with a row of its own takes many times as long. They add x, x², x·y,
+    /// (x − mean[channel])² or x − mean[channel]; what is not used may be any view. In two steps, a sum of many millions stays exact enough in 32 bits.
     /// </summary>
     internal void SumRows<T>(ArrayView1D<T, D> x, ArrayView1D<T, D> y, V mean, V rows, int width, int height, RowSum what, int channels = 1) where T : unmanaged, INumber<T>
         => Kernel(("SumRows", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, ArrayView1D<T, D>, V, V, int, int, Index2D>(SumRows_Kernel<T>), "SumRows")((int)rows.Length, x, y, mean, rows, width, (int)what, new Index2D(channels, height));
@@ -334,11 +334,11 @@ public sealed partial class IlgpuBackend
     private static void SumRows_Kernel<T>(Index1D row, ArrayView1D<T, D> x, ArrayView1D<T, D> y, V means, V rows, int width, int what, Index2D sizes) where T : unmanaged, INumber<T>
     {
         int block = row / sizes.Y, from = block * sizes.Y * width + row % sizes.Y, to = XMath.Min((block + 1) * sizes.Y * width, x.IntLength);
-        float s = 0f, mean = what == (int)RowSum.SquaredDistance ? means[block % sizes.X] : 0f;
+        float s = 0f, mean = what >= (int)RowSum.SquaredDistance ? means[block % sizes.X] : 0f;
         for (int i = from; i < to; i += sizes.Y)
         {
             float v = x[i].Value;
-            s += what == (int)RowSum.Values ? v : what == (int)RowSum.Squares ? v * v : what == (int)RowSum.Products ? v * y[i].Value : (v - mean) * (v - mean);
+            s += what == (int)RowSum.Values ? v : what == (int)RowSum.Squares ? v * v : what == (int)RowSum.Products ? v * y[i].Value : what == (int)RowSum.Distance ? v - mean : (v - mean) * (v - mean);
         }
         rows[row] = s;
     }
@@ -479,6 +479,12 @@ public sealed partial class IlgpuBackend
     }
 
     // ── group normalization ──
+
+    /// <summary>The first number of every group.</summary>
+    internal void FirstOf<T>(ArrayView1D<T, D> x, V first, int size) where T : unmanaged, INumber<T>
+        => Kernel(("FirstOf", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int>(FirstOf_Kernel<T>), "FirstOf")((int)first.Length, x, first, size);
+
+    private static void FirstOf_Kernel<T>(Index1D g, ArrayView1D<T, D> x, V first, int size) where T : unmanaged, INumber<T> => first[g] = x[g * size].Value;
 
     /// <summary>Every channel times its own number, in place.</summary>
     internal void ScaleChannels<T>(ArrayView1D<T, D> d, V gamma, int pixels) where T : unmanaged, INumber<T> => Kernel(("ScaleChannels", typeof(T)), acc => acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView1D<T, D>, V, int>(ScaleChannels_Kernel<T>), "ScaleChannels")((int)d.Length, d, gamma, pixels);

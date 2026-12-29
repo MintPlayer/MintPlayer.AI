@@ -5,7 +5,7 @@
 branch `m77-unet-device-graph` · investigated by a three-agent sweep · builds on
 [`CONV_GRAPH_TRAINER_PRD.md`](CONV_GRAPH_TRAINER_PRD.md) (M76)*
 
-**Status: being built; the table in §8 says what is done.** Numbers marked *(est.)* are calculated. The spikes
+**Status: built; what was measured is in §10.** Numbers marked *(est.)* are calculated. The spikes
 in §6 replace them with measurements. Findings come from reading the code; what was not checked says so.
 
 ## 1. Summary
@@ -367,7 +367,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.9** ✅ | The profiler, and the profile of both networks | #82.1 | S6 |
 | **M77.10** ✅ | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's | #82.4 | S7 |
 | **M77.10b** ✅ | Half precision, as an option (§4.12) | #82.2–3 | |
-| **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
+| **M77.11** ✅ | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
 M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all.
 
@@ -394,6 +394,7 @@ would refuse the checkpoints of the note network that exist now.
 
 | **S2** (2026-12-29) | 2x2 with stride 2, 64→32 to 256x512, batch 4, with our exchanged kernels: 3.6 ms forward, 1.3 for the input gradient, 2.3 for the weight gradient; cuDNN 1.2, 0.7 and 0.8. 4x4 was not measured | The exchanged layouts are kept: a step costs what the mirror costs, because it is the same three kernels |
 | **S3** (2026-12-29) | `WidthLinear` 512→64, C = 32, H = 256, batch 4: 2.2 ms forward, 2.6 input gradient, 2.5 weight gradient; back to 512: 1.2, 1.3 and 1.4. Bias forward 0.1 and 0.5 ms. **Bias gradient 4.3 and 3.1 ms**, more than any product. cuBLAS with TF32: 0.3 to 0.5 ms per product | `AddOffset` is kept for the bias; its gradient gets a sum in two steps, as feared in §4.4 |
+| **S4** (2026-12-29, after M77.5 instead of with it) | One group over 32x256x512 against 64-bit sums. Numbers around 0: output off by 2e-7. **Around 100: off by 1.6e-4, over the limit**, where PyTorch in 32 bits has 8e-6: small differences got lost in the sum of large numbers. 5.7 ms against 2.3 for BatchNorm | The first number of each group is now subtracted before adding up. Around 100: 1.9e-7, around 3: 1.2e-6, and 4.6 ms. The gradient of `beta` can still be off by 4e-4 of itself where it is the small remainder of a sum that cancels; PyTorch has 4e-5 there |
 | **S5** (2026-12-29) | Intermediate results of `SplitterNet`, 256x512, 4 parts, 3 levels, batch 4: 466 MB with 8 channels, 851 with 16, 1,204 with 24, 1,556 with 32. In proportion to the batch. A fourth level adds 3% | It fits in 6 GB with room to spare; a wider network is possible, and half precision doubles that |
 | **S6** (2026-12-29) | Marks on the card cost nothing measurable: 642 against 644 ms. Note network: ordinary products about 220 ms, depthwise 182, convolutions about 150, no other kernel above 28. U-Net (16 channels, batch 4): 161 ms, of which the sums of rows 27 and convolutions about 75 | The libraries help both. After them, the sums of `GroupNorm` and the biases are the largest of the U-Net |
 | **S7** (2026-12-29) | See the tables below | Ways A and B are built with TF32; half precision as an option (D6) |
@@ -432,6 +433,19 @@ would refuse the checkpoints of the note network that exist now.
 - **ILGPU's CPU accelerator cuts a number off to 16 bits where a card rounds it** (`HalfExtensions.ConvertFloatToHalf`). Errors
   that all point the same way do not cancel: the gradient of one bias was off by 38% there, against less than 3% on the card. So
   on that accelerator the kernels round before they convert (`SmallOnCpu`), and it now stays below 3% too.
+
+### D3: the real note training, 500 steps
+
+The training of MintPlayer.Spark on a temporary copy against this branch, seed 1 each time, one run after the other. The copy
+is removed.
+
+| | Mean loss of 500 steps | Per step, with a warm card (83 °C) |
+|---|---|---|
+| No options | 0.7036 | 816 ms |
+| NVIDIA's libraries, TF32 | 0.7036 | 581 ms |
+| The same with half precision | 0.7036 | 487 ms |
+
+After 500 of 25,000 steps the network hears no notes yet in any of the three (all scores are 0), so this compares the loss only.
 
 ### S7: beside PyTorch
 
