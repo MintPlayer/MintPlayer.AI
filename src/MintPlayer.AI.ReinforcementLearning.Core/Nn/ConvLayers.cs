@@ -73,6 +73,32 @@ public sealed class ConvTranspose2DLayer(ConvTranspose2DShape shape, Xoshiro256S
 }
 
 /// <summary>
+/// Connects all columns of a row with each other, with the same weights for every channel and row (PyTorch's <c>Linear</c> on
+/// the last axis of an image, and it starts like that). Weight [width, outWidth].
+/// </summary>
+public sealed class WidthLinearLayer(int channels, int height, int width, int outWidth, Xoshiro256StarStar rng) : IModule
+{
+    public Tensor Weight { get; } = ConvLayer.Uniform(rng, width, width, outWidth);
+    public Tensor Bias { get; } = ConvLayer.Uniform(rng, width, outWidth);
+
+    public Tensor Forward(Tensor input) => input.WidthLinear(Weight, Bias, channels, height);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+}
+
+/// <summary>
+/// Normalization per example and group of channels (PyTorch's <c>GroupNorm</c>), for batches too small for
+/// <see cref="BatchNorm2D"/>. With one group it takes the whole image together, with as many groups as channels each apart.
+/// </summary>
+public sealed class GroupNorm(int groups, int channels, float eps = 1e-5f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
+    public Tensor Beta { get; } = new(new float[channels], channels) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.GroupNorm(Gamma, Beta, groups, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma, Beta];
+}
+
+/// <summary>
 /// Batch normalization per channel (PyTorch's <c>BatchNorm2d</c>, with its defaults). Set <see cref="Training"/> to
 /// false to use the network: then it normalizes with the statistics that it gathered, and an image is no longer
 /// judged by the others in its batch.

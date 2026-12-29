@@ -30,8 +30,34 @@ def up(seed, n, ci, h, w, co, kh, kw, sh, sw, ph, pw):
                 y=numbers(y), dx=numbers(x.grad), dweight=ours(weight.grad), dbias=numbers(bias.grad))
 
 
+def group(seed, groups):
+    torch.manual_seed(seed)
+    x, gamma, beta = leaf(2, 4, 3, 5), leaf(4), leaf(4)
+    y = F.group_norm(x, groups, gamma, beta)
+    s = torch.randn_like(y)
+    (y * s).sum().backward()
+    return dict(groups=groups, x=numbers(x), gamma=numbers(gamma), beta=numbers(beta), seed=numbers(s),
+                y=numbers(y), dx=numbers(x.grad), dgamma=numbers(gamma.grad), dbeta=numbers(beta.grad))
+
+
+def losses(seed):
+    torch.manual_seed(seed)
+    x, y, w = leaf(3, 4), torch.randn(3, 4), 1 + 4 * torch.rand(3, 4)
+    y[0, 0] = x.detach()[0, 0]  # no difference at all
+    l1, squared = lambda: (w * F.l1_loss(x, y, reduction='none')).mean(), lambda: (w * F.mse_loss(x, y, reduction='none')).mean()
+    out = dict(x=numbers(x), y=numbers(y), w=numbers(w))
+    for name, loss in (('l1', l1), ('squared', squared), ('sum', lambda: 0.5 * l1() + 3 * squared())):
+        x.grad = None
+        value = loss()
+        value.backward()
+        out[name], out['d' + name] = numbers(value)[0], numbers(x.grad)
+    return out
+
+
 golden = dict(
     up=[up(1, 2, 3, 4, 5, 2, 2, 2, 2, 2, 0, 0), up(2, 2, 2, 3, 4, 3, 4, 4, 2, 2, 1, 1), up(3, 1, 3, 4, 3, 2, 3, 2, 1, 3, 1, 0)],
+    group=[group(11, 1), group(12, 2), group(13, 4)],
+    losses=losses(21),
 )
 with open(OUT, 'w', newline='\n') as f:
     json.dump(golden, f, separators=(',', ':'))

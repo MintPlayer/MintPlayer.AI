@@ -78,6 +78,34 @@ public class ImageOpsGradCheckTests
     }
 
     [Fact]
+    public void WidthLinear() => Check(t => t[0].WidthLinear(t[1], t[2], 2, 3), Noise(2, 2 * 3 * 5), Noise(5, 4), Noise(4));
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void GroupNorm(int groups) => Check(t => t[0].GroupNorm(t[1], t[2], groups), Noise(2, 4 * 6), Noise(4), Noise(4));
+
+    [Fact]
+    public void L1Loss_and_SquaredLoss()
+    {
+        // Far from the targets, because the absolute value has a corner at 0.
+        var targets = new Tensor([2f, -2f, 3f, 2f, -3f, -2f], 2, 3);
+        var weights = new Tensor([1f, 5f, 0f, 2f, 3f, 4f], 2, 3);
+        Check(t => t[0].L1Loss(targets, weights), Noise(2, 3));
+        Check(t => t[0].SquaredLoss(targets, weights), Noise(2, 3));
+        Check(t => Tensor.SumLosses((t[0].L1Loss(targets, weights), 0.5f), (t[0].Mul(t[1]).SquaredLoss(targets, weights), 2f)), Noise(2, 3), Noise(2, 3));
+    }
+
+    [Fact]
+    public void L1Loss_has_no_gradient_where_there_is_no_difference()
+    {
+        var x = new Tensor([1f, 2f], 1, 2) { RequiresGrad = true };
+        x.L1Loss(new Tensor([1f, 5f], 1, 2), new Tensor([4f, 4f], 1, 2)).Backward();
+        Assert.Equal([0f, -2f], x.Grad!);
+    }
+
+    [Fact]
     public void ConcatChannels() => Check(t => t[0].ConcatChannels(t[1], 2, 1, 3, 4), Noise(2, 24), Noise(2, 12));
 
     [Fact]
@@ -116,6 +144,13 @@ public class ImageOpsGradCheckTests
         Assert.Throws<ArgumentException>(() => x.ConvTranspose2D(Noise(4, 2), Noise(1), new ConvTranspose2DShape(2, 4, 4, 1, 1, 1, PadH: 2)));
         Assert.Throws<ArgumentException>(() => x.ConvTranspose2D(Noise(2, 4), Noise(1), new ConvTranspose2DShape(2, 4, 4, 1, 2, 2)));
         Assert.Throws<ArgumentException>(() => x.ConcatChannels(x, 2, 1, 4, 4));
+        Assert.Throws<ArgumentException>(() => x.WidthLinear(Noise(5, 2), Noise(2), 2, 4));
+        Assert.Throws<ArgumentException>(() => x.WidthLinear(Noise(4, 2), Noise(3), 2, 4));
+        Assert.Throws<ArgumentException>(() => x.GroupNorm(Noise(2), Noise(2), 3));
+        Assert.Throws<ArgumentException>(() => x.GroupNorm(Noise(2), Noise(1), 1));
+        Assert.Throws<ArgumentException>(() => x.L1Loss(Noise(1, 32), new Tensor(new float[32], 1, 32)));
+        Assert.Throws<ArgumentException>(() => Tensor.SumLosses());
+        Assert.Throws<ArgumentException>(() => Tensor.SumLosses((x, 1f)));
         Assert.Throws<ArgumentException>(() => x.Conv1x1(Noise(3, 2), Noise(2), 3, 2));
         Assert.Throws<ArgumentException>(() => x.AddChannelOffset(Noise(2, 3), 2, 4, 4));
         Assert.Throws<ArgumentException>(() => x.BceWithLogits(Noise(1, 32), new Tensor(new float[32], 1, 32)));

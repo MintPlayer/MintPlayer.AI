@@ -31,9 +31,10 @@ public sealed class DeviceGraphTrainer : IDisposable
     private readonly int _trainable;
     private readonly string _signature;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _gradientSum, _lossSum; // for a step with several batches
     private int _step, _averageUpdates;
 
-    /// <param name="loss">A recorded <see cref="Tensor.BceWithLogits"/>.</param>
+    /// <param name="loss">A recorded loss (<see cref="Tensor.BceWithLogits"/>, <see cref="Tensor.L1Loss"/>, <see cref="Tensor.SquaredLoss"/>), or several in <see cref="Tensor.SumLosses"/>.</param>
     /// <param name="inputs">The tensors that change with every batch, in the order in which <see cref="Step"/> gets them.</param>
     /// <param name="buffers">Numbers that training changes without a gradient (running statistics).</param>
     /// <param name="batch">Examples in a batch, whatever the recording had.</param>
@@ -77,6 +78,12 @@ public sealed class DeviceGraphTrainer : IDisposable
     public int StepCount => _step;
 
     /// <summary>
+    /// Each loss of the last step that read them, without its factor and in the order of <see cref="Tensor.SumLosses"/>, because
+    /// their sum hides which one gets better. Empty before that.
+    /// </summary>
+    public IReadOnlyList<float> LastLosses { get; private set; } = [];
+
+    /// <summary>
     /// One training step. Each input holds the whole batch. Reading the loss waits for the device; without it the call
     /// returns NaN as soon as the work is queued.
     /// </summary>
@@ -85,37 +92,84 @@ public sealed class DeviceGraphTrainer : IDisposable
         lock (_backend.DeviceLock)
         {
             Gradients(inputs);
-            _step++;
-            float correction1 = (float)(1 - Math.Pow(_options.Beta1, _step)), correction2 = (float)(1 - Math.Pow(_options.Beta2, _step));
-            _graph.Total(_gradients.View, _rows.View, _blocks.View, _squaredNorm.View, IlgpuBackend.RowSum.Squares, 1f);
-            _backend.AdamWUpdate(_weights.View.SubView(0, _trainable), _gradients.View, _m.View, _v.View, _squaredNorm.View,
-                new AdamWStep(learningRate, 1f - learningRate * _options.WeightDecay, _options.Beta1, _options.Beta2, _options.Epsilon, correction1, correction2, _options.ClipNorm));
-            if (_options.AverageDecay > 0)
-            {
-                _backend.MoveAverage(_average.View, _weights.View, _averageUpdates == 0 ? 0f : _options.AverageDecay);
-                _averageUpdates++;
-            }
-            return readLoss ? ReadLoss() : float.NaN;
+            Update(_gradients.View, learningRate);
+            return readLoss ? ReadLoss(_graph.View(_graph.Losses!)) : float.NaN;
         }
+    }
+
+    /// <summary>
+    /// One training step from several batches, each as large as <see cref="Batch"/>, for examples of which only few fit on the
+    /// device. The gradient and the loss are the mean over the batches, so for a network whose examples do not depend on each
+    /// other it is the step of one large batch, with the same learning rate and <see cref="DeviceTrainingOptions.ClipNorm"/>.
+    /// With <c>BatchNorm2D</c> it is not: each batch is normalized by itself, and moves the running statistics. <c>GroupNorm</c> has
+    /// no such problem.
+    /// </summary>
+    public float Step(IReadOnlyList<IReadOnlyList<float[]>> batches, float learningRate, bool readLoss = true)
+    {
+        if (batches.Count == 0) throw new ArgumentException("A step needs at least one batch.");
+        if (batches.Count == 1) return Step(batches[0], learningRate, readLoss);
+        foreach (var batch in batches) Check(batch); // before anything has changed
+        lock (_backend.DeviceLock)
+        {
+            _gradientSum ??= _backend.Accelerator.Allocate1D<float>(_trainable);
+            _lossSum ??= _backend.Accelerator.Allocate1D<float>(_graph.Factors.Count);
+            for (int i = 0; i < batches.Count; i++)
+            {
+                Gradients(batches[i]);
+                var losses = _graph.View(_graph.Losses!);
+                if (i == 0)
+                {
+                    _gradients.View.CopyTo(_backend.Accelerator.DefaultStream, _gradientSum.View);
+                    losses.CopyTo(_backend.Accelerator.DefaultStream, _lossSum.View);
+                }
+                else
+                {
+                    _backend.LaunchAddInto(_gradientSum.View, _gradients.View);
+                    _backend.LaunchAddInto(_lossSum.View, losses);
+                }
+            }
+            _backend.ScaleBy(_gradientSum.View, 1f / batches.Count);
+            _backend.ScaleBy(_lossSum.View, 1f / batches.Count);
+            Update(_gradientSum.View, learningRate);
+            return readLoss ? ReadLoss(_lossSum.View) : float.NaN;
+        }
+    }
+
+    private void Update(ArrayView1D<float, Stride1D.Dense> gradient, float learningRate)
+    {
+        _step++;
+        float correction1 = (float)(1 - Math.Pow(_options.Beta1, _step)), correction2 = (float)(1 - Math.Pow(_options.Beta2, _step));
+        _graph.Total(gradient, _rows.View, _blocks.View, _squaredNorm.View, IlgpuBackend.RowSum.Squares, 1f);
+        _backend.AdamWUpdate(_weights.View.SubView(0, _trainable), gradient, _m.View, _v.View, _squaredNorm.View,
+            new AdamWStep(learningRate, 1f - learningRate * _options.WeightDecay, _options.Beta1, _options.Beta2, _options.Epsilon, correction1, correction2, _options.ClipNorm));
+        if (_options.AverageDecay > 0)
+        {
+            _backend.MoveAverage(_average.View, _weights.View, _averageUpdates == 0 ? 0f : _options.AverageDecay);
+            _averageUpdates++;
+        }
+    }
+
+    private void Check(IReadOnlyList<float[]> inputs)
+    {
+        if (inputs.Count != _graph.Inputs.Count) throw new ArgumentException($"The network has {_graph.Inputs.Count} inputs, not {inputs.Count}.");
+        for (int i = 0; i < inputs.Count; i++)
+            if (inputs[i].Length != _graph.Inputs[i].Length) throw new ArgumentException($"Input {i} has {inputs[i].Length} numbers; a batch of {Batch} has {_graph.Inputs[i].Length}.");
     }
 
     private void Gradients(IReadOnlyList<float[]> inputs)
     {
-        if (inputs.Count != _graph.Inputs.Count) throw new ArgumentException($"The network has {_graph.Inputs.Count} inputs, not {inputs.Count}.");
+        Check(inputs);
         _graph.AllocateMemory();
-        for (int i = 0; i < inputs.Count; i++)
-        {
-            if (inputs[i].Length != _graph.Inputs[i].Length) throw new ArgumentException($"Input {i} has {inputs[i].Length} numbers; a batch of {Batch} has {_graph.Inputs[i].Length}.");
-            _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
-        }
+        for (int i = 0; i < inputs.Count; i++) _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
         _graph.Run();
     }
 
-    private float ReadLoss()
+    private float ReadLoss(ArrayView1D<float, Stride1D.Dense> from)
     {
-        var value = new float[1];
-        _graph.View(_graph.Loss!).CopyToCPU(value);
-        return value[0];
+        var values = new float[from.Length];
+        from.CopyToCPU(values);
+        LastLosses = values;
+        return values.Zip(_graph.Factors, (value, factor) => value * factor).Sum();
     }
 
     /// <summary>The loss and the gradients of one batch in the order of the parameters, without a training step (the running statistics do move). For tests.</summary>
@@ -126,7 +180,7 @@ public sealed class DeviceGraphTrainer : IDisposable
             Gradients(inputs);
             var all = new float[_trainable];
             _gradients.View.CopyToCPU(all);
-            return (ReadLoss(), Split(all).ToArray());
+            return (ReadLoss(_graph.View(_graph.Losses!)), Split(all).ToArray());
         }
     }
 
@@ -193,7 +247,7 @@ public sealed class DeviceGraphTrainer : IDisposable
         {
             _backend.Accelerator.Synchronize();
             _graph.Dispose();
-            foreach (var buffer in new[] { _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm }) buffer.Dispose();
+            foreach (var buffer in new[] { _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm, _gradientSum, _lossSum }) buffer?.Dispose();
         }
     }
 }

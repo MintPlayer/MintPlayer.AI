@@ -54,7 +54,9 @@ public class UNetOpsTests
             using var trainer = new DeviceGraphTrainer(backend, loss, recorded, parameters, [], n, new(ReuseBuffers: reuse));
             var (value, gradients) = trainer.DebugGradients(batch);
             Assert.Equal(expectedLoss.Data[0], value, 4);
-            for (int i = 0; i < parameters.Length; i++) ConvGoldenTests.Close(parameters[i].Grad!, gradients[i], 1e-4, weights[i].Name);
+            for (int i = 0; i < parameters.Length; i++)
+                if (parameters[i].Grad!.All(v => Math.Abs(v) < 1e-6)) Assert.All(gradients[i], v => Assert.True(Math.Abs(v) < 1e-6)); // cancelled by a normalization: only rounding is left
+                else ConvGoldenTests.Close(parameters[i].Grad!, gradients[i], 1e-4, weights[i].Name);
             results.Add(gradients);
             using var forward = trainer.CreateForward(output, recorded[0], n, average: false);
             ConvGoldenTests.Close(expected.Data, forward.Run(batch[0]), 1e-5, "output on the device");
@@ -142,6 +144,177 @@ public class UNetOpsTests
             var y = a.Forward(x);
             return b.Forward(y.Mul(y));
         }, [2, H, W], Named(a, b));
+    }
+
+    [Fact]
+    public void WidthLinear_as_a_bottleneck()
+    {
+        var (a, down, up) = (new Conv1x1Layer(C, 4, H, W, Rng()), new WidthLinearLayer(4, H, W, 3, Rng(8)), new WidthLinearLayer(4, H, 3, W, Rng(9)));
+        OnDeviceAndInOnnx(x =>
+        {
+            var y = a.Forward(x);
+            return y.Add(up.Forward(down.Forward(y).Relu()));
+        }, [4, H, W], Named(a, down, up));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void GroupNorm(int groups)
+    {
+        var (a, norm, b) = (new Conv1x1Layer(C, 4, H, W, Rng()), new GroupNorm(groups, 4), new Conv1x1Layer(4, 2, H, W, Rng(8)));
+        Noise(4, 5).CopyTo(norm.Gamma.Data, 0);
+        Noise(4, 6).CopyTo(norm.Beta.Data, 0);
+        OnDeviceAndInOnnx(x => b.Forward(norm.Forward(a.Forward(x)).Relu()), [2, H, W], Named(a, norm, b));
+    }
+
+    [Fact]
+    public void GroupNorm_of_an_example_does_not_depend_on_its_batch()
+    {
+        var norm = new GroupNorm(1, C);
+        float[] one = Noise(C * H * W, 1), batch = [.. Noise(C * H * W, 2), .. one, .. Noise(3 * C * H * W, 3)];
+        Tensor[] recorded = [Tensor.Zeros(1, C * H * W), Tensor.Zeros(1, C * H * W), Tensor.Zeros(1, C * H * W)];
+        var output = norm.Forward(recorded[0]);
+        using var backend = Backend();
+        using var trainer = new DeviceGraphTrainer(backend, output.L1Loss(recorded[1], recorded[2]), recorded, norm.Parameters(), [], 1, new());
+        using DeviceGraphForward alone = trainer.CreateForward(output, recorded[0], 1, average: false), together = trainer.CreateForward(output, recorded[0], 5, average: false);
+        // To the last bit, on both.
+        Assert.Equal(alone.Run(one), together.Run(batch)[one.Length..(2 * one.Length)]);
+        Assert.Equal(norm.Forward(new Tensor(one, 1, one.Length)).Data, norm.Forward(new Tensor(batch, 5, one.Length)).Data[one.Length..(2 * one.Length)]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void GroupNorm_matches_PyTorch(int index)
+    {
+        var g = Golden.GetProperty("group")[index];
+        Tensor Leaf(string name, params int[] sizes) => new(ConvGoldenTests.Floats(g, name), sizes) { RequiresGrad = true };
+        var (x, gamma, beta) = (Leaf("x", 2, 4 * 3 * 5), Leaf("gamma", 4), Leaf("beta", 4));
+        var y = x.GroupNorm(gamma, beta, g.GetProperty("groups").GetInt32());
+        y.Mul(new Tensor(ConvGoldenTests.Floats(g, "seed"), y.Shape)).Sum().Backward();
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "y"), y.Data, 1e-6, "output");
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "dx"), x.Grad!, 1e-5, "input gradient");
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "dgamma"), gamma.Grad!, 1e-5, "gamma gradient");
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "dbeta"), beta.Grad!, 1e-5, "beta gradient");
+    }
+
+    [Fact]
+    public void Losses_match_PyTorch()
+    {
+        var g = Golden.GetProperty("losses");
+        var (y, w) = (new Tensor(ConvGoldenTests.Floats(g, "y"), 3, 4), new Tensor(ConvGoldenTests.Floats(g, "w"), 3, 4));
+        foreach (var (name, make) in new (string, Func<Tensor, Tensor>)[] { ("l1", x => x.L1Loss(y, w)), ("squared", x => x.SquaredLoss(y, w)), ("sum", x => Tensor.SumLosses((x.L1Loss(y, w), 0.5f), (x.SquaredLoss(y, w), 3f))) })
+        {
+            var x = new Tensor(ConvGoldenTests.Floats(g, "x"), 3, 4) { RequiresGrad = true };
+            var loss = make(x);
+            loss.Backward();
+            Assert.Equal(g.GetProperty(name).GetSingle(), loss.Data[0], 5);
+            ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "d" + name), x.Grad!, 1e-6, name);
+        }
+    }
+
+    /// <summary>Two parts, a loss for each, and two more for their sum: one prediction with two losses, and results that a loss and a layer read.</summary>
+    private static (Tensor Loss, Tensor[] Each, Tensor[] Inputs) TwoParts(Conv1x1Layer a, Conv1x1Layer b, params Tensor[] inputs)
+    {
+        var (first, second) = (a.Forward(inputs[0]), b.Forward(inputs[0]).Sigmoid());
+        var sum = first.Add(second);
+        Tensor[] each = [first.L1Loss(inputs[1], inputs[3]), second.BceWithLogits(inputs[2], inputs[3]), sum.SquaredLoss(inputs[1], inputs[3]), sum.L1Loss(inputs[2], inputs[3])];
+        return (Tensor.SumLosses((each[0], 1f), (each[1], 0.5f), (each[2], 2f), (each[3], 0.25f)), each, inputs);
+    }
+
+    private static Tensor[] Examples(int n) => [Tensor.Zeros(n, C * H * W), Tensor.Zeros(n, 2 * H * W), Tensor.Zeros(n, 2 * H * W), Tensor.Zeros(n, 2 * H * W)];
+
+    private static float[][] Batch(int n, int seed) => [Noise(n * C * H * W, seed), Noise(n * 2 * H * W, seed + 1), Noise(n * 2 * H * W, seed + 2), Noise(n * 2 * H * W, seed + 3).Select(v => 2f + v).ToArray()];
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)] // recorded with two examples, which a sum of losses does not divide into
+    public void Several_losses_train_together(int recordedWith)
+    {
+        const int n = 4;
+        var (a, b) = (new Conv1x1Layer(C, 2, H, W, Rng()), new Conv1x1Layer(C, 2, H, W, Rng(8)));
+        Tensor[] parameters = [.. a.Parameters(), .. b.Parameters()];
+        var batch = Batch(n, 1);
+        var (expected, each, _) = TwoParts(a, b, [.. batch.Select(v => new Tensor(v, n, v.Length / n))]);
+        expected.Backward();
+
+        var (loss, _, inputs) = TwoParts(a, b, Examples(recordedWith));
+        using var backend = Backend();
+        var results = new List<float[][]>();
+        foreach (bool reuse in new[] { true, false })
+        {
+            using var trainer = new DeviceGraphTrainer(backend, loss, inputs, parameters, [], n, new(ReuseBuffers: reuse));
+            Assert.Empty(trainer.LastLosses);
+            var (value, gradients) = trainer.DebugGradients(batch);
+            Assert.Equal(expected.Data[0], value, 4);
+            for (int i = 0; i < each.Length; i++) Assert.Equal(each[i].Data[0], trainer.LastLosses[i], 4);
+            for (int i = 0; i < parameters.Length; i++) ConvGoldenTests.Close(parameters[i].Grad!, gradients[i], 1e-4, $"parameter {i}");
+            results.Add(gradients);
+        }
+        Assert.Equal(results[0], results[1]);
+    }
+
+    [Fact]
+    public void A_loss_in_the_wrong_place_is_refused()
+    {
+        var a = new Conv1x1Layer(C, 2, H, W, Rng());
+        var inputs = Examples(1);
+        using var backend = Backend();
+        DeviceGraphTrainer Make(Tensor loss) => new(backend, loss, inputs, a.Parameters(), [], 2, new());
+        var y = a.Forward(inputs[0]);
+        var loss = y.L1Loss(inputs[1], inputs[3]);
+        Assert.Throws<NotSupportedException>(() => Make(loss.Relu()));
+        Assert.Throws<NotSupportedException>(() => Make(Tensor.SumLosses((loss, 1f), (loss, 1f))));
+        Assert.Throws<NotSupportedException>(() => Make(Tensor.SumLosses((Tensor.SumLosses((loss, 1f)), 1f))));
+        Assert.Throws<NotSupportedException>(() => Make(y));
+    }
+
+    [Fact]
+    public void Four_batches_of_two_are_a_batch_of_eight()
+    {
+        var results = new List<(float[] Weights, float Loss, float[] Each, int Steps)>();
+        foreach (int count in new[] { 1, 4 })
+        {
+            var (a, b) = (new Conv1x1Layer(C, 2, H, W, Rng()), new Conv1x1Layer(C, 2, H, W, Rng(8)));
+            var (loss, _, inputs) = TwoParts(a, b, Examples(1));
+            using var backend = Backend();
+            using var trainer = new DeviceGraphTrainer(backend, loss, inputs, [.. a.Parameters(), .. b.Parameters()], [], 8 / count, new(ClipNorm: 0.1f, AverageDecay: 0.9f));
+            float last = 0;
+            for (int s = 0; s < 3; s++)
+            {
+                var whole = Batch(8, 10 * s);
+                last = trainer.Step([.. Enumerable.Range(0, count).Select(i => (IReadOnlyList<float[]>)[.. whole.Select(v => v[(i * v.Length / count)..((i + 1) * v.Length / count)])])], 1e-2f);
+            }
+            results.Add((trainer.Export().Weights, last, [.. trainer.LastLosses], trainer.StepCount));
+        }
+        Assert.Equal((3, 3), (results[0].Steps, results[1].Steps));
+        Assert.Equal(results[0].Loss, results[1].Loss, 4);
+        ConvGoldenTests.Close(results[0].Each, results[1].Each, 1e-4, "losses");
+        ConvGoldenTests.Close(results[0].Weights, results[1].Weights, 1e-4, "weights");
+    }
+
+    [Fact]
+    public void One_batch_in_a_list_is_an_ordinary_step_and_wrong_sizes_change_nothing()
+    {
+        var results = new List<float[]>();
+        foreach (bool list in new[] { true, false })
+        {
+            var (a, b) = (new Conv1x1Layer(C, 2, H, W, Rng()), new Conv1x1Layer(C, 2, H, W, Rng(8)));
+            var (loss, _, inputs) = TwoParts(a, b, Examples(1));
+            using var backend = Backend();
+            using var trainer = new DeviceGraphTrainer(backend, loss, inputs, [.. a.Parameters(), .. b.Parameters()], [], 2, new());
+            float[][] batch = Batch(2, 1), wrong = Batch(3, 1);
+            Assert.Throws<ArgumentException>(() => trainer.Step(Array.Empty<float[][]>(), 1e-2f));
+            Assert.Throws<ArgumentException>(() => trainer.Step(new float[][][] { batch, wrong }, 1e-2f));
+            Assert.Equal(0, trainer.StepCount);
+            if (list) trainer.Step(new float[][][] { batch }, 1e-2f);
+            else trainer.Step(batch, 1e-2f);
+            results.Add(trainer.Export().Weights);
+        }
+        Assert.Equal(results[0], results[1]);
     }
 
     [Theory]

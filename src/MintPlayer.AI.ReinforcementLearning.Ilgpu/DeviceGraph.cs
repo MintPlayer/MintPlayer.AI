@@ -31,6 +31,8 @@ internal sealed class DeviceGraph : IDisposable
     private readonly Dictionary<Tensor, int> _readers = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<Tensor> _trained = new(ReferenceEqualityComparer.Instance);
     private readonly bool _backward;
+    /// <summary>The losses that are trained with, in their order, and the factor of each.</summary>
+    private readonly List<(Tensor Loss, float Factor)> _losses = [];
     private long _top, _peak;
     private MemoryBuffer1D<float, Stride1D.Dense>? _memory;
 
@@ -56,8 +58,12 @@ internal sealed class DeviceGraph : IDisposable
         Inputs = inputs.Select(i => _values[i]).ToArray();
 
         var order = Order(root);
+        if (backward)
+            _losses.AddRange(root.Op is LossSumOp sum ? root.Parents.Zip(sum.Factors) : [(root, 1f)]);
+        Factors = _losses.Select(l => l.Factor).ToArray();
         foreach (var node in order) Count(node);
-        foreach (var node in order) Forward(node, node == root);
+        if (_losses.Any(l => l.Loss.Op is not LossOp)) throw new NotSupportedException("To train a network, its recording has to end with a loss.");
+        foreach (var node in order) Forward(node);
         if (backward)
             for (int i = order.Count - 1; i >= 0; i--) Backward(order[i]);
         else Output = _values[root];
@@ -66,8 +72,9 @@ internal sealed class DeviceGraph : IDisposable
 
     public IReadOnlyList<Slot> Inputs { get; }
     public Slot? Output { get; }
-    /// <summary>With a loss: its value, after a run.</summary>
-    public Slot? Loss { get; private set; }
+    /// <summary>With a loss: the value of each, after a run. What is trained with is their sum, each times its factor.</summary>
+    public Slot? Losses { get; private set; }
+    public IReadOnlyList<float> Factors { get; }
 
     /// <summary>What the intermediate results take. Known before anything is allocated.</summary>
     public long PeakBytes { get; }
@@ -210,8 +217,24 @@ internal sealed class DeviceGraph : IDisposable
                 Data(parents[0]);
                 Trained(parents[1]);
                 break;
-            case BceWithLogitsOp:
+            case WidthLinearOp:
+                Data(parents[0]);
+                Trained(parents[1]);
+                Trained(parents[2]);
+                if (_backward) Reads(parents[0]);
+                break;
+            case GroupNormOp:
+                Data(parents[0]);
+                Trained(parents[1]);
+                Trained(parents[2]);
+                break;
+            case LossOp:
+                if (_losses.Count(l => l.Loss == node) != 1) throw new NotSupportedException("A loss has to be the end of the graph, or go once into the sum of losses at the end.");
                 foreach (var parent in parents) Data(parent);
+                break;
+            case LossSumOp:
+                if (!_backward || _losses.Any(l => l.Loss.Op is not LossOp) || parents.Count != _losses.Count || !parents.SequenceEqual(_losses.Select(l => l.Loss)))
+                    throw new NotSupportedException("A sum of losses has to be the end of the graph, and only losses go into it.");
                 break;
             default:
                 throw new NotSupportedException($"{(op is null ? "An operation that does not describe itself" : op.GetType().Name)} (result {string.Join('x', node.Shape)}) cannot run on the device.");
@@ -244,24 +267,27 @@ internal sealed class DeviceGraph : IDisposable
 
     // ── writing the list ──
 
-    private void Forward(Tensor node, bool isRoot)
+    private void Forward(Tensor node)
     {
+        if (node.Op is LossSumOp) return; // whoever reads the losses adds them up
         var x = node.Parents[0];
         var from = _values[x];
-        if (node.Op is BceWithLogitsOp)
+        if (node.Op is LossOp op)
         {
-            if (!isRoot || !_backward) throw new NotSupportedException("A loss has to be the end of the graph.");
             Slot each = Allocate(from.Length), gradient = Allocate(from.Length), rows = Allocate((from.Length + 1023) / 1024), blocks = Allocate((rows.Length + 63) / 64);
-            Loss = Allocate(1);
-            var (y, w, loss) = (_values[node.Parents[1]], _values[node.Parents[2]], Loss);
+            Losses ??= Allocate(_losses.Count);
+            int index = _losses.FindIndex(l => l.Loss == node);
+            float factor = _losses[index].Factor;
+            var (y, w, loss) = (_values[node.Parents[1]], _values[node.Parents[2]], new Slot(Losses.Offset + index, 1));
             _steps.Add(() =>
             {
-                _backend.Bce(View(from), View(y), View(w), View(each), View(gradient));
+                if (op is BceWithLogitsOp) _backend.Bce(View(from), View(y), View(w), View(each), View(gradient), factor);
+                else _backend.Difference(View(from), View(y), View(w), View(each), View(gradient), op is SquaredLossOp ? 1 : 0, factor);
                 Total(View(each), View(rows), View(blocks), View(loss), IlgpuBackend.RowSum.Values, 1f / from.Length);
             });
             foreach (var slot in new[] { each, rows, blocks }) Release(slot);
             foreach (var parent in node.Parents) Done(parent);
-            _grads[x] = gradient;
+            Give(x, gradient); // added to that of another loss on the same prediction
             return;
         }
 
@@ -352,6 +378,43 @@ internal sealed class DeviceGraph : IDisposable
                 }
                 break;
             }
+            case WidthLinearOp wide:
+            {
+                var (weight, bias, height) = (Weight(node.Parents[1]), Weight(node.Parents[2]), wide.Channels * wide.Height);
+                var layout = new StridedLayout(height, wide.OutWidth, wide.Width, wide.Width, 1, height * wide.Width, wide.OutWidth, 1, 0, height * wide.OutWidth, bias: false);
+                _steps.Add(() =>
+                {
+                    _backend.Product(View(from), weight(), bias(), View(to), layout, _batch);
+                    _backend.AddOffset(View(to), bias(), View(to), height, wide.OutWidth);
+                });
+                break;
+            }
+            case GroupNormOp norm:
+            {
+                // As a batch normalization of one image that has a channel for every group of every example. The sums are divided as
+                // if there were one example, so that its outcome does not depend on how many there are.
+                var (gamma, beta, groups, size) = (Weight(node.Parents[1]), Weight(node.Parents[2]), _batch * norm.Groups, norm.Channels / norm.Groups * norm.Pixels);
+                var (width, height) = RowsOf(size, images: 1);
+                Slot normalized = Allocate(node), mean = Allocate(groups), variance = Allocate(groups), rows = Allocate((long)groups * height);
+                _steps.Add(() =>
+                {
+                    _backend.SumRows(View(from), View(from), View(rows), width, height, IlgpuBackend.RowSum.Values);
+                    _backend.SumChannels(View(rows), View(mean), height, 1f / size);
+                    _backend.SumRows(View(from), View(mean), View(rows), width, height, IlgpuBackend.RowSum.SquaredDistance, groups);
+                    _backend.SumChannels(View(rows), View(variance), height, 1f / size);
+                    _backend.Normalize(View(from), View(mean), View(variance), View(normalized), size, norm.Epsilon);
+                    _backend.ScaleShift(View(normalized), gamma(), beta(), View(to), norm.Pixels);
+                });
+                Release(rows);
+                Release(mean);
+                if (_backward) (_normalized[node], _statistics[node]) = (normalized, (mean, variance));
+                else
+                {
+                    Release(normalized);
+                    Release(variance);
+                }
+                break;
+            }
             case ChannelOffsetOp offset:
                 var added = Weight(node.Parents[1]);
                 _steps.Add(() => _backend.AddOffset(View(from), added(), View(to), offset.Height, offset.Width));
@@ -362,7 +425,7 @@ internal sealed class DeviceGraph : IDisposable
 
     private void Backward(Tensor node)
     {
-        if (node.Op is BceWithLogitsOp) return; // its gradient came with the loss
+        if (node.Op is LossOp or LossSumOp) return; // the gradient came with the loss
         if (!_grads.Remove(node, out var d)) return;
         var x = node.Parents[0];
         switch (node.Op)
@@ -453,6 +516,12 @@ internal sealed class DeviceGraph : IDisposable
                 Give(x, d);
                 break;
             }
+            case WidthLinearOp wide:
+                WideBackward(node, wide, d);
+                break;
+            case GroupNormOp norm:
+                GroupBackward(node, norm, d);
+                break;
             case ChannelOffsetOp offset:
                 var dOffset = Gradient(node.Parents[1]);
                 _steps.Add(() => _backend.OffsetBackward(View(d), dOffset, offset.Height, offset.Width));
@@ -513,6 +582,85 @@ internal sealed class DeviceGraph : IDisposable
         Release(d);
     }
 
+    private void WideBackward(Tensor node, WidthLinearOp wide, Slot d)
+    {
+        var x = node.Parents[0];
+        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        int height = wide.Channels * wide.Height, width = wide.Width, outWidth = wide.OutWidth, size = width * outWidth;
+
+        int rows = _batch * height, perPart = (int)Math.Ceiling(Math.Sqrt(rows));
+        var sums = Allocate((long)(rows + perPart - 1) / perPart * outWidth);
+        _steps.Add(() =>
+        {
+            _backend.SumColumns(View(d), View(sums), outWidth, perPart);
+            _backend.SumParts(View(sums), dBias);
+        });
+        Release(sums);
+
+        var (pieces, chunk) = Pieces(width, outWidth, height);
+        var parts = Allocate((long)_batch * pieces * size);
+        var layout = new StridedLayout(width, outWidth, height, 1, width, height * width, outWidth, 1, height * outWidth, size, bias: false, pieces, chunk);
+        _steps.Add(() =>
+        {
+            _backend.Product(View(from), View(d), dBias, View(parts), layout, _batch * pieces);
+            _backend.SumParts(View(parts), dWeight);
+        });
+        Release(parts);
+        Done(x);
+
+        if (NeedsGradient(x))
+        {
+            var to = Allocate(x);
+            var back = new StridedLayout(height, width, outWidth, outWidth, 1, height * outWidth, 1, outWidth, 0, height * width, bias: false);
+            _steps.Add(() => _backend.Product(View(d), weight(), dBias, View(to), back, _batch));
+            Give(x, to);
+        }
+        Release(d);
+    }
+
+    private void GroupBackward(Tensor node, GroupNormOp norm, Slot d)
+    {
+        var x = node.Parents[0];
+        var (normalized, variance) = (_normalized[node], _statistics[node].Variance);
+        var (gamma, dGamma, dBeta) = (Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        BiasBackward(d, norm.Channels, norm.Pixels, dBeta);
+        var (width, height) = RowsOf(norm.Pixels);
+        var rows = Allocate((long)_batch * norm.Channels * height);
+        _steps.Add(() =>
+        {
+            _backend.SumRows(View(d), View(normalized), View(rows), width, height, IlgpuBackend.RowSum.Products);
+            _backend.SumChannels(View(rows), dGamma, height, 1f);
+        });
+        Release(rows);
+
+        if (NeedsGradient(x))
+        {
+            int groups = _batch * norm.Groups, size = norm.Channels / norm.Groups * norm.Pixels;
+            var (wide, high) = RowsOf(size, images: 1);
+            Slot mean = Allocate(groups), slope = Allocate(groups), lines = Allocate((long)groups * high);
+            _steps.Add(() =>
+            {
+                _backend.ScaleChannels(View(d), gamma(), norm.Pixels);
+                _backend.SumRows(View(d), View(d), View(lines), wide, high, IlgpuBackend.RowSum.Values);
+                _backend.SumChannels(View(lines), View(mean), high, 1f / size);
+                _backend.SumRows(View(d), View(normalized), View(lines), wide, high, IlgpuBackend.RowSum.Products);
+                _backend.SumChannels(View(lines), View(slope), high, 1f / size);
+                _backend.GroupBackward(View(d), View(normalized), View(variance), View(mean), View(slope), size, norm.Epsilon);
+            });
+            foreach (var slot in new[] { mean, slope, lines }) Release(slot);
+        }
+        Release(normalized);
+        Release(variance);
+        Give(x, d);
+    }
+
+    /// <summary>A gradient of few numbers keeps only few groups of threads busy: into how many pieces to cut each sum until there are enough, and how long they are.</summary>
+    private (int Pieces, int Chunk) Pieces(int rows, int cols, int length)
+    {
+        int groups = ((rows + 79) / 80) * ((cols + 63) / 64), pieces = Math.Clamp(512 / (groups * _batch), 1, Math.Max(1, length / 256));
+        return (pieces, (length + pieces - 1) / pieces);
+    }
+
     /// <summary>The sum of a gradient per channel.</summary>
     private void BiasBackward(Slot d, int channels, int pixels, V dBias)
     {
@@ -529,9 +677,8 @@ internal sealed class DeviceGraph : IDisposable
     /// <summary>From what a convolution read (<paramref name="x"/>) and the gradient of what it wrote (<paramref name="dy"/>); a transposed one gives them the other way round.</summary>
     private void WeightBackward(ConvGeometry g, bool pointwise, Slot x, Slot dy, V dWeight)
     {
-        // A gradient of few numbers keeps only few groups busy: cut the sum in pieces until there are enough.
-        int groups = ((g.Taps + 79) / 80) * ((g.OutC + 63) / 64), pieces = Math.Clamp(512 / (groups * _batch), 1, Math.Max(1, g.OutPixels / 256));
-        int chunk = (g.OutPixels + pieces - 1) / pieces, all = _batch * pieces, size = g.Taps * g.OutC;
+        var (pieces, chunk) = Pieces(g.Taps, g.OutC, g.OutPixels);
+        int all = _batch * pieces, size = g.Taps * g.OutC;
         var parts = Allocate((long)all * size);
         _steps.Add(() =>
         {
@@ -560,12 +707,15 @@ internal sealed class DeviceGraph : IDisposable
     /// <c>Width</c> pixels each, and then those of a channel in all images. The two steps are made about equally long,
     /// with threads in multiples of 32 where the image allows it, because so many read memory together.
     /// </summary>
-    private (int Width, int Height) RowsOf(int pixels)
+    /// <param name="images">How many images go into one sum.</param>
+    private (int Width, int Height) RowsOf(int pixels, int images)
     {
-        double ideal = Math.Sqrt((double)pixels * _batch);
+        double ideal = Math.Sqrt((double)pixels * images);
         return Enumerable.Range(1, pixels).Where(width => pixels % width == 0).Select(width => (Width: width, Height: pixels / width))
             .OrderBy(r => r.Height % 32 == 0 ? 0 : 1).ThenBy(r => Math.Abs(Math.Log(r.Width / ideal))).First();
     }
+
+    private (int Width, int Height) RowsOf(int pixels) => RowsOf(pixels, _batch);
 
     /// <summary>One number out of many: threads that take 1024 each, then 64 of those, and then what is left.</summary>
     internal void Total(V values, V rows, V blocks, V total, IlgpuBackend.RowSum what, float scale)

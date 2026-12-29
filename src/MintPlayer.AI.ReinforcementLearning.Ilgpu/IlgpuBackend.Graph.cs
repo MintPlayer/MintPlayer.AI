@@ -388,6 +388,22 @@ public sealed partial class IlgpuBackend
         d[i] = gamma[c] / XMath.Sqrt(variance[c] + eps) * (d[i] - dBeta[c] / count - dGamma[c] / count * normalized[i]);
     }
 
+    // ── group normalization ──
+
+    /// <summary>Every channel times its own number, in place.</summary>
+    internal void ScaleChannels(V d, V gamma, int pixels) => Kernel(nameof(ScaleChannels), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, int>(ScaleChannels_Kernel))((int)d.Length, d, gamma, pixels);
+    private static void ScaleChannels_Kernel(Index1D i, V d, V gamma, int pixels) => d[i] *= gamma[i / pixels % gamma.IntLength];
+
+    /// <summary>The gradient of the input, in place of that of the normalized numbers. <paramref name="mean"/> and <paramref name="slope"/> are per example and group.</summary>
+    internal void GroupBackward(V d, V normalized, V variance, V mean, V slope, int size, float eps)
+        => Kernel(nameof(GroupBackward), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V, int, float>(GroupBackward_Kernel))((int)d.Length, d, normalized, variance, mean, slope, size, eps);
+
+    private static void GroupBackward_Kernel(Index1D i, V d, V normalized, V variance, V mean, V slope, int size, float eps)
+    {
+        int g = i / size;
+        d[i] = (d[i] - mean[g] - slope[g] * normalized[i]) / XMath.Sqrt(variance[g] + eps);
+    }
+
     // ── one number at a time ──
 
     internal void AddTo(V a, V b, V sum) => Kernel(nameof(AddTo), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V>(AddTo_Kernel))((int)sum.Length, a, b, sum);
@@ -442,15 +458,44 @@ public sealed partial class IlgpuBackend
         dOffset[i] = s;
     }
 
-    /// <summary>The loss of each element, and its gradient divided by the number of elements. Neither overflows, however large the logit.</summary>
-    internal void Bce(V logits, V targets, V weights, V loss, V gradient)
-        => Kernel(nameof(Bce), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V>(Bce_Kernel))((int)logits.Length, logits, targets, weights, loss, gradient);
+    /// <summary>
+    /// The first step of adding up columns: <c>parts[p · width + column]</c> is the sum over the rows of part p. With one step only
+    /// as many threads as there are columns would work, each on a very long sum.
+    /// </summary>
+    internal void SumColumns(V x, V parts, int width, int rowsPerPart)
+        => Kernel(nameof(SumColumns), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, int, int>(SumColumns_Kernel))((int)parts.Length, x, parts, width, rowsPerPart);
 
-    private static void Bce_Kernel(Index1D i, V logits, V targets, V weights, V loss, V gradient)
+    private static void SumColumns_Kernel(Index1D i, V x, V parts, int width, int rowsPerPart)
+    {
+        int block = width * rowsPerPart, part = i / width, to = XMath.Min((part + 1) * block, x.IntLength);
+        float s = 0f;
+        for (int at = part * block + i % width; at < to; at += width) s += x[at];
+        parts[i] = s;
+    }
+
+    internal void ScaleBy(V x, float factor) => Kernel(nameof(ScaleBy), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, float>(ScaleBy_Kernel))((int)x.Length, x, factor);
+    private static void ScaleBy_Kernel(Index1D i, V x, float factor) => x[i] *= factor;
+
+    /// <summary>The absolute (<paramref name="squared"/> 0) or squared difference of each element, and its gradient times <paramref name="factor"/> and divided by the number of elements.</summary>
+    internal void Difference(V x, V targets, V weights, V loss, V gradient, int squared, float factor)
+        => Kernel(nameof(Difference), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V, int, float>(Difference_Kernel))((int)x.Length, x, targets, weights, loss, gradient, squared, factor);
+
+    private static void Difference_Kernel(Index1D i, V x, V targets, V weights, V loss, V gradient, int squared, float factor)
+    {
+        float d = x[i] - targets[i], w = weights[i];
+        loss[i] = w * (squared == 1 ? d * d : XMath.Abs(d));
+        gradient[i] = factor * (w * (squared == 1 ? 2f * d : d > 0f ? 1f : d < 0f ? -1f : 0f) / x.IntLength);
+    }
+
+    /// <summary>The loss of each element, and its gradient times <paramref name="factor"/> and divided by the number of elements. Neither overflows, however large the logit.</summary>
+    internal void Bce(V logits, V targets, V weights, V loss, V gradient, float factor)
+        => Kernel(nameof(Bce), acc => acc.LoadAutoGroupedStreamKernel<Index1D, V, V, V, V, V, float>(Bce_Kernel))((int)logits.Length, logits, targets, weights, loss, gradient, factor);
+
+    private static void Bce_Kernel(Index1D i, V logits, V targets, V weights, V loss, V gradient, float factor)
     {
         float x = logits[i], y = targets[i], w = weights[i], e = XMath.Exp(-XMath.Abs(x));
         loss[i] = w * (XMath.Max(x, 0f) - x * y + XMath.Log(1f + e));
-        gradient[i] = w * ((x >= 0f ? 1f / (1f + e) : e / (1f + e)) - y) / logits.IntLength;
+        gradient[i] = factor * (w * ((x >= 0f ? 1f / (1f + e) : e / (1f + e)) - y) / logits.IntLength);
     }
 
     /// <summary>AdamW over all parameters at once; the gradient is first scaled down to the largest norm, from its squared norm on the card.</summary>

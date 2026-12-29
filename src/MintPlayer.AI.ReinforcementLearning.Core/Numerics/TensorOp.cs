@@ -37,8 +37,26 @@ public sealed record BatchNormOp(int Channels, int Pixels, float Epsilon, float 
 /// <summary>A learned [C, W] added at every row of an image. Parents: input, offset.</summary>
 public sealed record ChannelOffsetOp(int Channels, int Height, int Width) : TensorOp;
 
-/// <summary>Weighted binary cross-entropy on logits, the mean over all elements. Parents: logits, targets, weights.</summary>
-public sealed record BceWithLogitsOp : TensorOp;
+/// <summary>A matrix along the width of an image, the same for every channel and row. Parents: input, weight, bias.</summary>
+public sealed record WidthLinearOp(int Channels, int Height, int Width, int OutWidth) : TensorOp;
+
+/// <summary>Normalization per example and group of channels. Parents: input, gamma, beta.</summary>
+public sealed record GroupNormOp(int Groups, int Channels, int Pixels, float Epsilon) : TensorOp;
+
+/// <summary>A loss: one number, the mean over all elements. Parents: prediction, targets, weights.</summary>
+public abstract record LossOp : TensorOp;
+
+/// <summary>Weighted binary cross-entropy on logits.</summary>
+public sealed record BceWithLogitsOp : LossOp;
+
+/// <summary>Weighted absolute difference.</summary>
+public sealed record L1LossOp : LossOp;
+
+/// <summary>Weighted squared difference.</summary>
+public sealed record SquaredLossOp : LossOp;
+
+/// <summary>The sum of losses, each times its factor. Parents: the losses.</summary>
+public sealed record LossSumOp(IReadOnlyList<float> Factors) : TensorOp;
 
 /// <summary>The sizes and settings of a transposed 2-D convolution, each per direction (H = rows, W = columns).</summary>
 public readonly record struct ConvTranspose2DShape(int InC, int InH, int InW, int OutC, int KH, int KW, int StrideH = 1, int StrideW = 1, int PadH = 0, int PadW = 0)
