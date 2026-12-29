@@ -264,9 +264,22 @@ Defaults that the plan follows unless the owner says otherwise.
 |---|---|---|
 | **D1** | When is the speed good enough? | When a step of the note network takes **at most 1.25 times PyTorch's**, measured one after the other on the same cool card, both in the same precision. Each of the ways of §4.10 is built only if S7 predicts that it makes the step at least 20% shorter |
 | **D2** | How is an ONNX file run in a test? | **Decided by the owner (2026-12-29):** `Microsoft.ML.OnnxRuntime` 1.31.1, the version of the browser, as a dependency of the **test project only** (152 MB to download). It is what the browser uses as well, so it tests the real thing. The published packages stay free of it. S1 confirms |
-| **D3** | Where does the check of the note network's 500 steps run? | In a local MintPlayer.Spark checkout that points to this branch's projects, by hand, without a commit there. Only if half precision is built |
+| **D3** | Where do the bench and the 500 steps of the note network run? | **Decided by the owner (2026-12-29): in a temporary copy inside this repository.** Steps below the table |
 | **D4** | Is an operation to cut channels apart added? | No, no issue asks for it, and one head per part does without (§2) |
 | **D5** | What does the file of the splitter give back? | **Decided by the owner (2026-12-29): the finished parts, from two inputs** (#83), the picture and the mix. So the multiplication exists once, for training and browser. The plan had assumed one picture for both |
+
+**The temporary copy (D3).** `MintPlayer.NoteHearing` and `MintPlayer.NoteHearing.Training` from
+`MintPlayer.Spark/libs/music/note-hearing`, 111 KB of source without `bin` and `obj`:
+
+1. Copy both to `temp-note-hearing/` in the root and add that folder to `.git/info/exclude` **first**, so that it can never
+   be committed. It is not added to the solution.
+2. In the copy only, replace the two package references by project references to `Core` and `Ilgpu` of this branch.
+3. Run with `--data` on a new, empty folder, and `--clips` and `--filters` on the existing files in Spark's `data/notes`.
+   **Never leave out `--data`:** the default would write over the finished network and its log.
+4. The same seed twice, 500 steps, as now and with the faster option. Compare the losses; they go in §10.
+5. Remove the folder, the new data folder and the line in `.git/info/exclude`.
+
+Not tried yet: whether the copy builds without Spark's `Directory.Build.props`.
 
 ## 6. Spikes
 
