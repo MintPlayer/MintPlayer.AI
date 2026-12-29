@@ -210,7 +210,8 @@ large one then.
 ### 4.10 Speed (#82): as fast as PyTorch
 
 **The owner's aim (2026-12-29): a speed similar to PyTorch's.** Research of the same day, from the source of PyTorch and
-of ILGPU 1.5.3 (shallow clones in `C:\Repos`), NVIDIA's documentation and reviews. *Nothing was timed: the card was busy.*
+of ILGPU 1.5.3 (shallow clones in `C:\Repos`), NVIDIA's documentation and reviews. **Measured afterwards: §10, S7. What follows is corrected where the measurements
+differ.**
 
 **PyTorch has no fast convolution kernels of its own to copy.** For these layers it calls NVIDIA's closed libraries: cuDNN
 for convolutions (`cudnnConvolutionForward`, `…BackwardData`, `…BackwardFilter` in `native/cudnn/Conv_v7.cpp`), cuBLAS for
@@ -222,9 +223,8 @@ matrix products. These use the tensor cores of the card. Those are out of reach 
 | Tensor cores, 16-bit with sums in 32 | 2x (the same table) |
 | Tensor cores, 16-bit with sums in 16 | 4x ([AnandTech](https://www.anandtech.com/show/16057), the same table) |
 
-**But 16 bits is not the first problem.** The 1x1 layer runs 6.2 thousand million operations in 2.7 ms, about 2.3
-TFLOP/s. The card can do about 10.9 in 32 bits *(est., 3,840 cores at 1.4 GHz)*. So **our own product reaches about a fifth
-of what the card can do in the precision we already use.**
+**But 16 bits is not needed for the tensor cores.** Both libraries can take 32-bit numbers and round them to 19 bits (TF32)
+on the way into the cores. So the memory of the graph stays as it is, and no scaling of the loss is needed.
 
 **Three ways, in the order in which they are tried:**
 
@@ -242,9 +242,11 @@ the rest have to become faster too, so B or C is needed as well.
 - **NVIDIA's files do not go in our packages.** The licence of cuDNN allows distribution only as part of an application
   that meets its conditions, and forbids use that would put it under an open-source licence (clause 2.5,
   [licence](https://docs.nvidia.com/cudnn/reference/eula)). The user installs them, or points to those of PyTorch.
-- **Half precision** follows with A and B, because their gain is there: intermediate results in 16 bits; weights, their
-  gradients, moments and statistics in 32. The loss is scaled, and a step with a gradient that is not finite is skipped
-  and lowers the scale. It touches much: the memory of the graph is one block of 32-bit floats. It also halves the memory.
+- **Half precision is not built.** On top of the libraries it would save about 40 ms of about 420 *(est. from S7)*, less than
+  the 20% of D1, and it touches the memory of the whole graph. What it would still bring is half the memory. For that there
+  are small batches (#81) and GroupNorm (#80).
+- **TF32 rounds the numbers that go in**, so a product is off by about 3e-4, where 32 bits give 1e-6. PyTorch does this by
+  default in convolutions. The option says so.
 - **Profile first**, still: `DeviceTrainingOptions.Profile`, off by default. It marks **each kernel launch**, because one
   step of the list launches up to seven. Launches pass through `Kernel(key, …)`, so the key can be the label.
 
@@ -295,13 +297,10 @@ themselves**: look first whether another job is using it. S1 and S5 need no card
 | **S4** | Are the sums of GroupNorm exact enough, and how long do they take? | 1 group over 32x256x512 (4 million numbers per sum) against 64-bit sums; time against BatchNorm | Two steps or three. **Limit: relative error 1e-5** |
 | **S5** | What fits in 6 GB? | `IntermediateBytes` of the full `SplitterNet` for several C, depths and batches. The planner knows this before it allocates | The size used in S6; whether batches of 2 to 6 are the right guess |
 | **S6** | Where does the time go? | The profiler of §4.10 on the note network and on `SplitterNet`; also the step time with profiling on against off | Item 1 of #82; which kernels S7 and item 4 look at |
-| **S7a** | How fast is cuBLAS? | The 1x1 product and `WidthLinear`, forward and both gradients, in 32 and 16 bits, on ILGPU's memory and stream, beside our kernels | Way A |
-| **S7b** | How fast is cuDNN, called from C#? | 3x3, 3x9, depthwise 5x5 and 1x49, and 2x2 transposed, forward and both gradients, 32 and 16 bits, with the files of a PyTorch install | Way B |
-| **S7c** | What does PyTorch take per layer? | The same layers and the whole note network in PyTorch, 32 and 16 bits, on the same day | The aim of D1, and which layers are behind |
-| **S7d** | Does `Half` work as storage in an ILGPU kernel, and is it faster? (S6 of M76) | The 1x1 and one 3x3 product with 16-bit storage and 32-bit sums | Whether half precision also makes sense without the libraries |
-
-**The spikes on the card wait** until the practice songs of the splitter are split: that job was using the whole card on
-2026-12-29, and timings beside it would be worthless.
+| **S7a** *(done)* | How fast is cuBLAS? | The 1x1 product and `WidthLinear`, forward and both gradients, in 32 and 16 bits, on ILGPU's memory and stream, beside our kernels | Way A |
+| **S7b** *(done)* | How fast is cuDNN, called from C#? | 3x3, 3x9, depthwise 5x5 and 1x49, and 2x2 transposed, forward and both gradients, 32 and 16 bits, with the files of a PyTorch install | Way B |
+| **S7c** *(done)* | What does PyTorch take per layer? | The same layers and the whole note network in PyTorch, 32 and 16 bits, on the same day | The aim of D1, and which layers are behind |
+| **S7d** *(dropped, half precision is not built)* | Does `Half` work as storage in an ILGPU kernel, and is it faster? (S6 of M76) | The 1x1 and one 3x3 product with 16-bit storage and 32-bit sums | Whether half precision also makes sense without the libraries |
 
 S2 to S4 run together with their milestone, because their kernels are the spike. **When to stop and ask:** if S2 misses
 its limit with a direct kernel as well, or if S5 says that no useful splitter fits at batch 2.
@@ -346,7 +345,7 @@ Each milestone goes through all five places of §4.1 before the next begins. All
 | **M77.7** | Several inputs; `SplitterNet` as a whole: fixture, graph, reuse, ONNX | #83, #75–#80 | S5 |
 | **M77.8** | Several batches in one step | #81 | |
 | **M77.9** | The profiler, and the profile of both networks | #82.1 | S6 |
-| **M77.10** | S7, then cuBLAS, cuDNN, half precision or better kernels, as far as D1 asks | #82.2–4 | S7a–d |
+| **M77.10** | cuBLAS and cuDNN with TF32, as an option; the whole step beside PyTorch's; then perhaps the depthwise kernels | #82.2–4 | S7 |
 | **M77.11** | The hash again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `OPTIMIZATIONS.md`, `PLAN.md`, the results in §10 | all | |
 
 M77.1 to M77.6 do not depend on each other, except that M77.7 needs them all. **If M77.10 turns out large, everything
@@ -373,5 +372,43 @@ would refuse the checkpoints of the note network that exist now.
 |---|---|---|
 | **S1** (2026-12-29) | ONNX Runtime 1.31.1 runs the file of the small note network in the test project and gives our output (relative difference below 1e-5). The planned nodes of GroupNorm, written by hand, differ from PyTorch by 4.8e-7 in ONNX's evaluator and in ONNX Runtime 1.32.0. PyTorch 2.11 keeps the names of all weights; only sizes and the direction of a `Linear` need a node | D2 holds, and `Read` can take the new layers from PyTorch too |
 
-**The guard of M77.0:** `graph-hash cpu` in the Bench tool gave the same hash twice on the code of `master`. The hash on
-the card is made as soon as the card is free, from the commit of M77.0, before the graph changes.
+| **S2** (2026-12-29) | 2x2 with stride 2, 64→32 to 256x512, batch 4, with our exchanged kernels: 3.6 ms forward, 1.3 for the input gradient, 2.3 for the weight gradient; cuDNN 1.2, 0.7 and 0.8. 4x4 was not measured | The exchanged layouts are kept: a step costs what the mirror costs, because it is the same three kernels |
+| **S3** (2026-12-29) | `WidthLinear` 512→64, C = 32, H = 256, batch 4: 2.2 ms forward, 2.6 input gradient, 2.5 weight gradient; back to 512: 1.2, 1.3 and 1.4. Bias forward 0.1 and 0.5 ms. **Bias gradient 4.3 and 3.1 ms**, more than any product. cuBLAS with TF32: 0.3 to 0.5 ms per product | `AddOffset` is kept for the bias; its gradient gets a sum in two steps, as feared in §4.4 |
+| **S7** (2026-12-29) | See the tables below | Ways A and B are built with TF32; half precision is not |
+
+**The guard of M77.0**, made with the code of `master`, each twice with the same outcome. On the card, full size:
+`92134D5BA6A0C5A6B5FB0D3294E4F9738368B884382F82963658BF3D59E2A6C7`. On the CPU accelerator, small:
+`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`. Both count on the owner's computer only.
+
+### S7: beside PyTorch
+
+RTX 3060 Laptop, nothing else on the card, middle of 13 or 15 runs. PyTorch 2.11 (CUDA 12.8), with cuBLAS 12.8 and cuDNN
+9.19; our C# calls the same two files. **Milliseconds for forward + input gradient + weight gradient:**
+
+| Layer (batch 16 unless said) | Ours | PyTorch, 32 bits | Library from C#, TF32 | Library from C#, 16 bits |
+|---|---|---|---|---|
+| 1x1, 80→160 | 12.2 | 8.7 | **3.5** (cuBLAS) | 1.7 |
+| 3x9, 24→80, stride 1,3 | 90.1 | 28.6 | **23.5** (cuDNN) | 11.7 |
+| 3x5, 8→24 | 29.3 | 7.2 | **7.0** (cuDNN) | 23.5 |
+| 3x3, 64→64, batch 4 | 24.5 | 6.5 | **4.9** (cuDNN) | 2.4 |
+| 2x2, stride 2, 32→64, batch 4 | 7.3 | 3.2 | **2.7** (cuDNN) | 2.9 |
+| depthwise 5x5, gaps of 8 | **9.8** | 11.2 | 10.3 | 10.5 |
+| depthwise 1x49 | **16.4** | 18.3 | 44.5 | 17.5 |
+
+| Whole step of the note network | 32 bits | TF32 | Half precision |
+|---|---|---|---|
+| PyTorch | 491 ms | 403 ms | 319 ms, 2.2 GB |
+| Ours | about 650 ms | **about 420 ms *(est.)*** | about 380 ms *(est.)* |
+
+- **With the libraries the step comes within the 1.25 of D1**, compared in the same precision *(est.: today's step minus what
+  the 1x1, 3x9 and 3x5 layers save)*.
+- **The splitter gains more:** a U-Net consists of 3x3 layers, and those become five times as fast.
+- **Our depthwise kernels are already faster than NVIDIA's**, and stay. They take about 180 ms of the step *(est.)*, so a better
+  one would be the next gain, for everybody and without a library.
+- An earlier version of this plan said that our product reaches a fifth of what the card can do. That compared with a
+  theoretical peak. cuBLAS in 32 bits is 1.5 times as fast as ours, not five times.
+- The outputs were compared with ours: equal up to 1e-6 in 32 bits, and up to 3e-4 with TF32.
+
+**For the binding:** cuDNN 9 writes **48 bytes** per algorithm record, not the 32 of its visible fields; too small a record
+corrupts memory without a message. Its default setting is TF32; 32 bits is `CUDNN_FMA_MATH` (3). With 16-bit data the type
+of the convolution and its constants stay 32 bits. In cuBLAS, TF32 is `CUBLAS_COMPUTE_32F_FAST_TF32` (77).
