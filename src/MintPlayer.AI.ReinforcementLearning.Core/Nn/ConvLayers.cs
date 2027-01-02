@@ -116,6 +116,7 @@ public sealed class BandLinearLayer : IModule
 /// </summary>
 public sealed class GroupNorm(int groups, int channels, float eps = 1e-5f) : IModule
 {
+    public int Groups => groups;
     public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
     public Tensor Beta { get; } = new(new float[channels], channels) { RequiresGrad = true };
 
