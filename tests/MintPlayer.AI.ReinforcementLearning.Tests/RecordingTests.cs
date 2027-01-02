@@ -25,9 +25,9 @@ public class RecordingTests
             ((loss, inputs), (output, use)) = (net.Record(), net.RecordUse());
             parameters = [.. net.Parameters()];
         }
-        else if (network == "mixer")
+        else if (network != "note")
         {
-            var net = new MixerNet(MixerNetShape.Small, rng);
+            BandNet net = network == "mixer" ? new MixerNet(MixerNetShape.Small, rng) : new AttentionNet(AttentionNetShape.Small(2, 4), rng);
             (loss, output, inputs) = net.Record();
             (use, parameters) = ([inputs[0]], [.. net.Parameters()]);
         }
@@ -55,6 +55,8 @@ public class RecordingTests
     [InlineData("splitter", true)]
     [InlineData("mixer", false)]
     [InlineData("mixer", true)]
+    [InlineData("attention", false)]
+    [InlineData("attention", true)]
     public void A_compiled_graph_keeps_no_recorded_result(string network, bool half)
     {
         using var backend = Backend();

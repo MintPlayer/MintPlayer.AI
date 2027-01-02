@@ -16,7 +16,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// <param name="Folder">Where the files of both are.</param>
 /// <param name="FullPrecision">
 /// False lets the libraries round the numbers that go into a product to 19 bits (TF32), as PyTorch does by default in its
-/// convolutions; a result is then off by about 0.03%. True keeps all 32 bits, and is slower. With <see cref="DeviceTrainingOptions.HalfPrecision"/> it makes no difference.
+/// convolutions; a result is then off by about 0.03%. True keeps all 32 bits, and is slower. With <see cref="DeviceTrainingOptions.HalfPrecision"/> it makes a difference for attention only, whose tables have 32 bits.
 /// </param>
 public sealed record NvidiaLibraries(string Folder, bool FullPrecision = false);
 

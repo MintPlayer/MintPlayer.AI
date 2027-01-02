@@ -5,7 +5,7 @@ using MintPlayer.AI.ReinforcementLearning.Ilgpu;
 using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>
-/// <c>graph-bench [note|splitter|memory] [folder of NVIDIA's libraries, or -] [full] [half]</c>: a training step on the graphics card, in time, in
+/// <c>graph-bench [note|splitter|mixer|attention|memory] [folder of NVIDIA's libraries, or -] [full] [half]</c>: a training step on the graphics card, in time, in
 /// memory and per kernel. Run it with nothing else on the card.
 /// </summary>
 internal static class GraphBench
@@ -32,6 +32,13 @@ internal static class GraphBench
             var net = new SplitterNet(Splitter, new Xoshiro256StarStar(1));
             var (loss, inputs) = net.Record();
             Measure("U-Net", loss, inputs, net.Parameters(), [], 4, options);
+        }
+        if (what is "mixer" or "attention")
+        {
+            var large = AttentionNetShape.Large();
+            BandNet net = what is "mixer" ? new MixerNet(new(large.In, large.Out, large.Channels, large.Moments, 10), new Xoshiro256StarStar(1)) : new AttentionNet(large, new Xoshiro256StarStar(1));
+            var (loss, _, inputs) = net.Record();
+            Measure(what, loss, inputs, net.Parameters(), [], 4, options);
         }
     }
 
@@ -74,10 +81,16 @@ internal static class GraphBench
             var (loss, inputs) = net.Record();
             var row = new[] { 1, 2, 4, 6 }.Select(batch =>
             {
-                using var trainer = new DeviceGraphTrainer(backend, loss, inputs, net.Parameters(), [], batch, new());
-                return $"batch {batch}: {trainer.IntermediateBytes / 1e6,6:F0} MB";
+                long bytes = DeviceGraphTrainer.Measure(backend, loss, inputs, net.Parameters(), [], batch, new()).Intermediate;
+                return $"batch {batch}: {bytes / 1e6,6:F0} MB";
             });
             Console.WriteLine($"{shape.Channels,3} channels, {shape.Levels} levels, {net.Parameters().Sum(p => p.Length),10:N0} weights  {string.Join("   ", row)}");
         }
+        // The network of rule 4 in D4 of docs/prd/BANDS_ATTENTION_GROWTH_PRD.md.
+        var bands = new AttentionNet(AttentionNetShape.Large(), new Xoshiro256StarStar(1));
+        var recorded = bands.Record();
+        foreach (bool keep in new[] { false, true })
+            foreach (int batch in new[] { 4, 2 })
+                Console.WriteLine($"Attention, 5 blocks, {bands.Parameters().Sum(p => p.Length):N0} weights, 16 bits, batch {batch}{(keep ? ", everything kept" : "")}: {DeviceGraphTrainer.Measure(backend, recorded.Loss, recorded.Inputs, bands.Parameters(), [], batch, new(HalfPrecision: true) { KeepEverything = keep })}");
     }
 }

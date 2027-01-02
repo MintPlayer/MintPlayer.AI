@@ -17,15 +17,16 @@ public interface IHasBuffers
 /// The convolution layers of a network that is trained with labels. Weights and biases start as in PyTorch: uniform
 /// within ±1/√(inputs of one output).
 /// </summary>
-public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor bias) : IModule
+public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor? bias) : IModule
 {
     public Conv2DShape Shape { get; } = shape;
     public Tensor Weight { get; } = weight;
-    public Tensor Bias { get; } = bias;
+    public bool HasBias => bias is not null;
+    public Tensor Bias => bias ?? throw new InvalidOperationException("This layer was made without a bias.");
 
     public abstract Tensor Forward(Tensor input);
 
-    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+    public IEnumerable<Tensor> Parameters() => bias is null ? [Weight] : [Weight, bias];
 
     protected internal static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
     {
@@ -52,10 +53,10 @@ public sealed class DepthwiseConv2DLayer(Conv2DShape shape, Xoshiro256StarStar r
 }
 
 /// <summary>Mixes the channels of each pixel. Weight [inC, outC].</summary>
-public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshiro256StarStar rng)
-    : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), Uniform(rng, inC, outC))
+public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshiro256StarStar rng, bool bias = true)
+    : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), bias ? Uniform(rng, inC, outC) : null)
 {
-    public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, Bias, Shape.InC, Shape.OutC);
+    public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, HasBias ? Bias : null, Shape.InC, Shape.OutC);
 }
 
 /// <summary>

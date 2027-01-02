@@ -14,10 +14,17 @@ namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 /// Keep the results of the layers and their gradients in 16 bits, which takes about half the memory. Weights, their
 /// gradients and the state of the optimizer stay in 32. Numbers above 65,504 do not fit, so scale the inputs. A step whose
 /// gradients became too large for 16 bits is skipped, and the next ones use a smaller <see cref="DeviceGraphTrainer.LossScale"/>. To know
-/// that, every step waits for the device.
+/// that, every step waits for the device. The tables of attention and all sums have 32 bits here too.
 /// </param>
 public sealed record DeviceTrainingOptions(float WeightDecay = 1e-2f, float Beta1 = 0.9f, float Beta2 = 0.999f, float Epsilon = 1e-8f,
-    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true, NvidiaLibraries? Libraries = null, bool HalfPrecision = false);
+    float ClipNorm = float.PositiveInfinity, float AverageDecay = 0f, bool ReuseBuffers = true, NvidiaLibraries? Libraries = null, bool HalfPrecision = false)
+{
+    /// <summary>The most numbers of an attention table on the device at once, if a single row does not need more. It changes the memory and not the outcome.</summary>
+    internal long LargestTable { get; init; } = 1 << 25;
+
+    /// <summary>Keeps all results for the way back instead of making some again, to compare with.</summary>
+    internal bool KeepEverything { get; init; }
+}
 
 /// <summary>
 /// Trains a network on the device from a recording of it, so that a new network needs no trainer of its own (PLAN
@@ -38,13 +45,14 @@ public sealed class DeviceGraphTrainer : IDisposable
     private readonly int _trainable;
     private readonly string _signature;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm;
-    private MemoryBuffer1D<float, Stride1D.Dense>? _gradientSum, _lossSum; // for a step with several batches
+    private readonly MemoryBuffer1D<float, Stride1D.Dense> _gradientSum, _lossSum; // for a step with several batches
     private int _step, _averageUpdates, _goodSteps;
 
     /// <param name="loss">A recorded loss (<see cref="Tensor.BceWithLogits"/>, <see cref="Tensor.L1Loss"/>, <see cref="Tensor.SquaredLoss"/>), or several in <see cref="Tensor.SumLosses"/>.</param>
     /// <param name="inputs">The tensors that change with every batch, in the order in which <see cref="Step"/> gets them.</param>
     /// <param name="buffers">Numbers that training changes without a gradient (running statistics).</param>
     /// <param name="batch">Examples in a batch, whatever the recording had.</param>
+    /// <exception cref="InvalidOperationException">The card has not enough free memory. All of it is taken here, and nothing more later.</exception>
     public DeviceGraphTrainer(IlgpuBackend backend, Tensor loss, IReadOnlyList<Tensor> inputs, IEnumerable<Tensor> parameters, IEnumerable<Tensor> buffers, int batch, DeviceTrainingOptions options)
     {
         (_backend, _options, Batch) = (backend, options, batch);
@@ -53,41 +61,77 @@ public sealed class DeviceGraphTrainer : IDisposable
         _trainable = trainable.Sum(p => p.Length);
         int all = _stored.Sum(t => t.Length);
         _signature = string.Join(' ', _stored.Select(t => string.Join('x', t.Shape)));
-        var acc = backend.Accelerator;
+        lock (backend.DeviceLock)
+            try
+            {
+                if (options.Libraries is not null) backend.Nvidia(options.Libraries); // refuses before anything is allocated
+                Memory = Stored(_trainable, all);
+                long? free = backend.FreeMemory();
+                Memory.Check(free, batch);
+                _gradients = Zeros(backend, _trainable);
+                _graph = Graph(backend, loss, inputs, _stored, () => _weights!.View, _gradients, batch, options);
+                Memory = Memory with { Intermediate = _graph.PeakBytes, Tables = _graph.TableBytes };
+                Memory.Check(free, batch);
+                _weights = backend.Accelerator.Allocate1D<float>(all);
+                _gradientSum = backend.Accelerator.Allocate1D<float>(_trainable);
+                _lossSum = backend.Accelerator.Allocate1D<float>(_graph.Factors.Count);
+                _m = Zeros(backend, _trainable);
+                _v = Zeros(backend, _trainable);
+                _average = Zeros(backend, all);
+                _rows = Zeros(backend, (_trainable + 1023) / 1024);
+                _blocks = Zeros(backend, ((int)_rows.Length + 63) / 64);
+                _squaredNorm = Zeros(backend, 1);
+                _graph.AllocateMemory();
+                Memory.Confirm(free, backend.FreeMemory(), batch);
+                if (options.HalfPrecision) _graph.Scale = 65536f;
+                CopyFromNetwork();
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+    }
+
+    private static MemoryBuffer1D<float, Stride1D.Dense> Zeros(IlgpuBackend backend, int length)
+    {
+        var buffer = backend.Accelerator.Allocate1D<float>(length);
+        buffer.MemSetToZero();
+        return buffer;
+    }
+
+    private static DeviceMemory Stored(long trainable, long all) => new(all * sizeof(float), 2 * trainable * sizeof(float), 2 * trainable * sizeof(float), all * sizeof(float), 0, 0);
+
+    /// <summary>
+    /// What a trainer would take, without making it, so that a network can be too large for the device. A recording with
+    /// <see cref="GradMode.ShapesOnly"/> is enough. With <see cref="DeviceTrainingOptions.Libraries"/> the numbers can differ a little from those without.
+    /// </summary>
+    public static DeviceMemory Measure(IlgpuBackend backend, Tensor loss, IReadOnlyList<Tensor> inputs, IEnumerable<Tensor> parameters, IEnumerable<Tensor> buffers, int batch, DeviceTrainingOptions options)
+    {
+        var trainable = parameters.ToArray();
+        Tensor[] stored = [.. trainable, .. buffers];
+        int count = trainable.Sum(p => p.Length);
         lock (backend.DeviceLock)
         {
-            if (options.Libraries is not null) backend.Nvidia(options.Libraries); // refuses before anything is allocated
-            _weights = acc.Allocate1D<float>(all);
-            _gradients = Zeros(_trainable);
-            _m = Zeros(_trainable);
-            _v = Zeros(_trainable);
-            _average = Zeros(all);
-            _rows = Zeros((_trainable + 1023) / 1024);
-            _blocks = Zeros(((int)_rows.Length + 63) / 64);
-            _squaredNorm = Zeros(1);
-            _graph = Graph(loss, inputs, () => _weights.View, batch, backward: true, options.ReuseBuffers);
-            if (options.HalfPrecision) _graph.Scale = 65536f;
-            CopyFromNetwork();
-        }
-
-        MemoryBuffer1D<float, Stride1D.Dense> Zeros(int length)
-        {
-            var buffer = acc.Allocate1D<float>(length);
-            buffer.MemSetToZero();
-            return buffer;
+            using var gradients = backend.Accelerator.Allocate1D<float>(count);
+            using var graph = Graph(backend, loss, inputs, stored, () => throw new InvalidOperationException("This graph is only measured."), gradients, batch, options);
+            return Stored(count, stored.Sum(t => (long)t.Length)) with { Intermediate = graph.PeakBytes, Tables = graph.TableBytes };
         }
     }
 
-    private IDeviceGraph Graph(Tensor root, IReadOnlyList<Tensor> inputs, Func<ArrayView1D<float, Stride1D.Dense>> weights, int batch, bool backward, bool reuse)
+    private static IDeviceGraph Graph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<ArrayView1D<float, Stride1D.Dense>> weights, MemoryBuffer1D<float, Stride1D.Dense> gradients, int batch, DeviceTrainingOptions options, bool backward = true)
     {
-        return !_options.HalfPrecision ? Of<Full>() : _backend.Accelerator.AcceleratorType == AcceleratorType.CPU ? Of<SmallOnCpu>() : Of<Small>();
+        return !options.HalfPrecision ? Of<Full>() : backend.Accelerator.AcceleratorType == AcceleratorType.CPU ? Of<SmallOnCpu>() : Of<Small>();
 
-        IDeviceGraph Of<T>() where T : unmanaged, INumber<T> => new DeviceGraph<T>(_backend, root, inputs, _stored, weights, _gradients.View, batch, backward, reuse, _options.Libraries);
+        IDeviceGraph Of<T>() where T : unmanaged, INumber<T> => new DeviceGraph<T>(backend, root, inputs, stored, weights, gradients.View, batch, backward, !backward || options.ReuseBuffers, options);
     }
 
     public int Batch { get; }
 
-    /// <summary>What the intermediate results take on the device; known before the first step allocates it.</summary>
+    /// <summary>What the trainer has taken on the device. To know it without taking it, use <see cref="Measure"/>.</summary>
+    public DeviceMemory Memory { get; }
+
+    /// <summary>What the intermediate results take on the device.</summary>
     public long IntermediateBytes => _graph.PeakBytes;
 
     /// <summary>
@@ -133,8 +177,6 @@ public sealed class DeviceGraphTrainer : IDisposable
         foreach (var batch in batches) Check(batch); // before anything has changed
         lock (_backend.DeviceLock)
         {
-            _gradientSum ??= _backend.Accelerator.Allocate1D<float>(_trainable);
-            _lossSum ??= _backend.Accelerator.Allocate1D<float>(_graph.Factors.Count);
             for (int i = 0; i < batches.Count; i++)
             {
                 Gradients(batches[i]);
@@ -200,7 +242,6 @@ public sealed class DeviceGraphTrainer : IDisposable
     private void Gradients(IReadOnlyList<float[]> inputs)
     {
         Check(inputs);
-        _graph.AllocateMemory();
         _backend.Mark(BetweenKernels);
         for (int i = 0; i < inputs.Count; i++) _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
         _graph.Run();
@@ -220,7 +261,6 @@ public sealed class DeviceGraphTrainer : IDisposable
     {
         lock (_backend.DeviceLock)
         {
-            _graph.AllocateMemory();
             _graph.Spoil();
             Gradients(inputs);
             var all = new float[_trainable];
@@ -265,7 +305,7 @@ public sealed class DeviceGraphTrainer : IDisposable
     }
 
     /// <summary>
-    /// The same network to use instead of to train, with the weights that are on the device now and later.
+    /// The same network to use instead of to train, with the weights that are on the device now and later. Its memory is taken here, if it fits.
     /// </summary>
     /// <param name="output">Recorded in the mode in which it is used, from the same network.</param>
     /// <param name="average">With the running average of the weights instead of the last ones.</param>
@@ -273,7 +313,26 @@ public sealed class DeviceGraphTrainer : IDisposable
 
     /// <summary>The same for a network with several inputs, in the order in which <see cref="DeviceGraphForward.Run(IReadOnlyList{float[]})"/> gets them.</summary>
     public DeviceGraphForward CreateForward(Tensor output, IReadOnlyList<Tensor> inputs, int batch, bool average)
-        => new(_backend, Graph(output, inputs, () => average ? _average.View : _weights.View, batch, backward: false, reuse: true));
+    {
+        lock (_backend.DeviceLock)
+        {
+            var graph = Graph(_backend, output, inputs, _stored, () => average ? _average.View : _weights.View, _gradients, batch, _options, backward: false);
+            try
+            {
+                var memory = new DeviceMemory(0, 0, 0, 0, graph.PeakBytes, graph.TableBytes);
+                long? free = _backend.FreeMemory();
+                memory.Check(free, batch);
+                graph.AllocateMemory();
+                memory.Confirm(free, _backend.FreeMemory(), batch);
+                return new(_backend, graph);
+            }
+            catch
+            {
+                graph.Dispose();
+                throw;
+            }
+        }
+    }
 
     private float[] Download(MemoryBuffer1D<float, Stride1D.Dense> buffer)
     {
@@ -296,7 +355,7 @@ public sealed class DeviceGraphTrainer : IDisposable
         lock (_backend.DeviceLock)
         {
             _backend.Accelerator.Synchronize();
-            _graph.Dispose();
+            _graph?.Dispose(); // all of these are missing when the constructor refused
             foreach (var buffer in new[] { _weights, _gradients, _m, _v, _average, _rows, _blocks, _squaredNorm, _gradientSum, _lossSum }) buffer?.Dispose();
         }
     }
@@ -320,7 +379,6 @@ public sealed class DeviceGraphForward : IDisposable
             if (inputs[i].Length != _graph.Inputs[i].Length) throw new ArgumentException($"Input {i} has {inputs[i].Length} numbers instead of {_graph.Inputs[i].Length}.");
         lock (_backend.DeviceLock)
         {
-            _graph.AllocateMemory();
             for (int i = 0; i < inputs.Count; i++) _graph.View(_graph.Inputs[i]).CopyFromCPU(inputs[i]);
             _graph.Run();
             var output = new float[_graph.Output!.Length];

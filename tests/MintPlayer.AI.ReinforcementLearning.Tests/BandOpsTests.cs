@@ -20,7 +20,7 @@ public class BandOpsTests
     private static int[] Integers(JsonElement parent, string name) => [.. parent.GetProperty(name).EnumerateArray().Select(v => v.GetInt32())];
 
     /// <summary>An operation without weights: its output and its input gradient.</summary>
-    private static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor> operation)
+    internal static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor> operation)
     {
         int[] shape = Integers(g, "shape");
         float[] data = ConvGoldenTests.Floats(g, "x");
@@ -32,7 +32,7 @@ public class BandOpsTests
     }
 
     /// <summary>An operation with weights: its output, and the gradients of its input and of each weight.</summary>
-    private static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor[], Tensor> operation, params string[] names)
+    internal static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor[], Tensor> operation, params string[] names)
     {
         var weights = names.Select(name => ConvGoldenTests.Floats(g, name)).Select(w => new Tensor(w, w.Length) { RequiresGrad = true }).ToArray();
         MatchesPyTorch(g, (x, shape) => operation(x, shape, weights));
@@ -237,7 +237,7 @@ public class BandOpsTests
     public void A_reshaped_result_that_others_read_too()
     {
         // Before and after: an activation that reads its own result, a layer that reads its input, and a sum.
-        var (a, b, c) = (new Conv1x1Layer(C, 4, H, W, Rng()), new Conv1x1Layer(8, 4, H, W / 2, Rng(8)), new Conv1x1Layer(4, 4, H, W, Rng(9)));
+        var (a, b, c) = (new Conv1x1Layer(C, 4, H, W, Rng()), new Conv1x1Layer(8, 8, H, W / 2, Rng(8)), new Conv1x1Layer(4, 4, H, W, Rng(9)));
         OnDeviceAndInOnnx(x =>
         {
             var y = a.Forward(x).Tanh();

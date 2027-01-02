@@ -22,6 +22,7 @@ internal interface IDeviceGraph : IDisposable
     Slot? Losses { get; }
     IReadOnlyList<float> Factors { get; }
     long PeakBytes { get; }
+    long TableBytes { get; }
     float Scale { get; set; }
     void AllocateMemory();
     void Spoil();
@@ -39,7 +40,7 @@ internal interface IDeviceGraph : IDisposable
 /// How the results of layers and their gradients are kept. Weights and their gradients, statistics, sums, losses, and the
 /// inputs and output for the caller always have 32 bits.
 /// </typeparam>
-internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber<T>
+internal sealed partial class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber<T>
 {
     private const int Alignment = 64;
 
@@ -67,10 +68,11 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
 
     /// <param name="root">The loss (with <paramref name="backward"/>) or the output.</param>
     /// <param name="stored">Parameters and then buffers, as they lie in <paramref name="weights"/>; the gradients have the parameters at the same places.</param>
-    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse, NvidiaLibraries? libraries = null)
+    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse, DeviceTrainingOptions options)
     {
-        _nvidia = libraries is null ? null : backend.Nvidia(libraries);
+        _nvidia = options.Libraries is null ? null : backend.Nvidia(options.Libraries);
         (_backend, _weights, _gradients, _batch, _backward, _reuse) = (backend, weights, gradients, batch, backward, reuse);
+        (_largestTable, _keepEverything) = (options.LargestTable, options.KeepEverything);
         long at = 0;
         foreach (var tensor in stored)
         {
@@ -97,6 +99,8 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         if (!backward && inputs.Select((input, i) => (input, i)).FirstOrDefault(p => !order.Any(n => n.Parents.Contains(p.input))) is { input: { } unused, i: var at0 })
             throw new ArgumentException($"The output does not use input {at0} ({string.Join('x', unused.Shape)}).");
         if (_losses.Any(l => l.Loss.Op is not LossOp)) throw new NotSupportedException("To train a network, its recording has to end with a loss.");
+        foreach (var node in order)
+            if (node.Op is AttentionOp attention) AllocateTurns(attention);
         if (_half)
             foreach (var input in inputs.Where(input => order.Any(n => n.Op is not LossOp && n.Parents.Contains(input))))
             {
@@ -134,6 +138,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         _readers.Clear();
         _trained.Clear();
         _losses.Clear();
+        _again.Clear();
     }
 
     private int IndexOf(Tensor loss) => _losses.FindIndex(l => l.Loss == loss);
@@ -150,10 +155,24 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>What the gradients are multiplied with, those of the weights included, because 16 bits have no room for very small numbers.</summary>
     public float Scale { get; set; } = 1f;
 
-    public void AllocateMemory() => _memory ??= _backend.Accelerator.Allocate1D<float>(_peak);
+    public void AllocateMemory()
+    {
+        if (_memory is not null) return;
+        _memory = _backend.Accelerator.Allocate1D<float>(_peak);
+        UploadConstants();
+    }
+
+    private void UploadConstants()
+    {
+        foreach (var (at, numbers) in _constants) View(at).CopyFromCPU(numbers);
+    }
 
     /// <summary>For tests: every number that is read before something is written there becomes visible in the outcome.</summary>
-    public void Spoil() => _memory!.View.MemSet(_backend.Accelerator.DefaultStream, 0xFF); // all ones: not a number, in 32 and in 16 bits
+    public void Spoil()
+    {
+        _memory!.View.MemSet(_backend.Accelerator.DefaultStream, 0xFF); // all ones: not a number, in 32 and in 16 bits
+        UploadConstants();
+    }
 
     public V View(Slot slot) => _memory!.View.SubView(slot.Offset, slot.Length);
 
@@ -224,7 +243,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void Done(Tensor tensor)
     {
         if (_stored.ContainsKey(tensor) || --_readers[Source(tensor)] > 0) return;
-        Release(_values[tensor]);
+        Release(_values[Source(tensor)]);
     }
 
     /// <summary>The result whose place this one has: a <see cref="ReshapeOp"/> has none of its own, and the two are read as one.</summary>
@@ -261,6 +280,12 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void Count(Tensor node)
     {
         void Reads(Tensor tensor) => _readers[Source(tensor)] = _readers.GetValueOrDefault(Source(tensor)) + 1;
+        // On the way back. A result that is made again there is not kept for it.
+        void ReadsLater(Tensor tensor)
+        {
+            if (IsMadeAgain(Source(tensor))) _again[Source(tensor)] = _again.GetValueOrDefault(Source(tensor)) + 1;
+            else Reads(tensor);
+        }
         var (op, parents) = (node.Op, node.Parents);
         switch (op)
         {
@@ -283,16 +308,23 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Data(parents[1]);
                 // The gradient of one side is made from the other. A side is kept only for that.
-                if (NeedsGradient(parents[0])) Reads(parents[1]);
-                if (NeedsGradient(parents[1])) Reads(parents[0]);
+                if (NeedsGradient(parents[0])) ReadsLater(parents[1]);
+                if (NeedsGradient(parents[1])) ReadsLater(parents[0]);
                 break;
             case ReluOp or SigmoidOp or TanhOp:
                 Data(parents[0]);
-                if (_backward) Reads(node);
+                if (_backward) ReadsLater(node);
                 break;
             case GeluOp:
                 Data(parents[0]);
-                if (_backward) Reads(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
+                break;
+            case AttentionOp or GateHeadsOp:
+                foreach (var parent in parents)
+                {
+                    Data(parent);
+                    if (_backward) ReadsLater(parent);
+                }
                 break;
             case RmsNormOp or BandRmsNormOp:
                 Data(parents[0]);
@@ -302,13 +334,13 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Trained(parents[1]);
                 Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
                 break;
             case ConvOp conv:
                 Data(parents[0]);
                 Trained(parents[1]);
-                Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (parents.Count > 2) Trained(parents[2]);
+                if (_backward) ReadsLater(parents[0]);
                 var s = conv.Shape;
                 if (s.StrideH > 1 && s.DilationH > 1 || s.StrideW > 1 && s.DilationW > 1)
                     throw new NotSupportedException($"A convolution with a stride and a dilation in the same direction has no kernel: {s}.");
@@ -328,7 +360,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Trained(parents[1]);
                 Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
                 break;
             case GroupNormOp:
                 Data(parents[0]);
@@ -449,7 +481,16 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 _steps.Add(() => _backend.TanhTo(Of(from), Of(to)));
                 break;
             case GeluOp:
-                _steps.Add(() => _backend.GeluTo(Of(from), Of(to)));
+                Gelu(from, to);
+                break;
+            case GateHeadsOp gate:
+                Gate(from, _values[node.Parents[1]], to, gate);
+                Done(node.Parents[1]);
+                break;
+            case AttentionOp attention:
+                Attend(attention, from, _values[node.Parents[1]], _values[node.Parents[2]], to);
+                Done(node.Parents[1]);
+                Done(node.Parents[2]);
                 break;
             case RmsNormOp or BandRmsNormOp:
                 RmsForward(node, from, to);
@@ -467,16 +508,18 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             }
             case ConvOp conv:
             {
-                var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(conv.Shape));
+                // Without a bias, any view stands in its place, and nothing reads it.
+                bool hasBias = node.Parents.Count > 2;
+                var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[hasBias ? 2 : 1]), new ConvGeometry(conv.Shape));
                 if (conv.Depthwise) _steps.Add(() => _backend.DepthwiseForward(Of(from), weight(), bias(), Of(to), g));
                 else if (_nvidia is not null)
                 {
                     WithLibrary(Side.Output, conv.Shape, from, to, weight);
-                    _steps.Add(() => _backend.AddOffset(Of(to), bias(), Of(to), g.OutPixels, 1));
+                    if (hasBias) _steps.Add(() => _backend.AddOffset(Of(to), bias(), Of(to), g.OutPixels, 1));
                 }
                 else if (conv.Shape.IsPointwise)
                 {
-                    var layout = new StridedLayout(g.OutC, g.InPixels, g.InC, 1, g.OutC, 0, g.InPixels, 1, g.InC * g.InPixels, g.OutC * g.InPixels, bias: true);
+                    var layout = new StridedLayout(g.OutC, g.InPixels, g.InC, 1, g.OutC, 0, g.InPixels, 1, g.InC * g.InPixels, g.OutC * g.InPixels, bias: hasBias);
                     _steps.Add(() => _backend.Product(Plain(weight()), Of(from), bias(), Of(to), layout, _batch));
                 }
                 else _steps.Add(() => _backend.Product(Plain(weight()), Of(from), bias(), Of(to), new ConvForwardLayout(g), _batch));
@@ -652,7 +695,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             {
                 var other = node.Parents[1];
                 bool first = NeedsGradient(x), second = NeedsGradient(other);
-                var (a, b) = (_values[x], _values[other]);
+                var (a, b) = (second ? Kept(x) : _values[x], first ? Kept(other) : _values[other]); // the other side of each that needs a gradient
                 if (first && second)
                 {
                     var copy = Numbers(d.Length); // before d itself changes
@@ -687,13 +730,19 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Give(x, d);
                 break;
             case GeluOp:
-                var input = _values[x];
+                var input = Kept(x);
                 _steps.Add(() => _backend.GeluBackward(Of(d), Of(input)));
                 Done(x);
                 Give(x, d);
                 break;
             case RmsNormOp or BandRmsNormOp:
                 RmsBackward(node, d);
+                break;
+            case GateHeadsOp gate:
+                GateBackward(node, gate, d);
+                break;
+            case AttentionOp attention:
+                AttentionBackward(node, attention, d);
                 break;
             case ConvTransposeOp up:
                 TransposedBackward(node, up, d);
@@ -740,9 +789,10 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void ConvBackward(Tensor node, ConvOp conv, Slot d)
     {
         var (x, g) = (node.Parents[0], new ConvGeometry(conv.Shape));
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        bool hasBias = node.Parents.Count > 2;
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[hasBias ? 2 : 1]));
 
-        BiasBackward(d, g.OutC, g.OutPixels, dBias);
+        if (hasBias) BiasBackward(d, g.OutC, g.OutPixels, dBias);
 
         if (conv.Depthwise)
         {
@@ -777,7 +827,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void TransposedBackward(Tensor node, ConvTransposeOp up, Slot d)
     {
         var (x, g) = (node.Parents[0], new ConvGeometry(up.Shape.Mirror));
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         BiasBackward(d, g.InC, g.InPixels, dBias);
         WeightBackward(up.Shape.Mirror, d, from, dWeight);
         Done(x);
@@ -794,7 +844,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void WideBackward(Tensor node, WidthLinearOp wide, Slot d)
     {
         var x = node.Parents[0];
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         int height = wide.Channels * wide.Height, width = wide.Width, outWidth = wide.OutWidth, size = width * outWidth;
 
         int rows = _batch * height;
@@ -863,8 +913,8 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 _backend.SumLines(Of(from), Of(from), some, bands[b]);
                 _backend.NormalizeLines(Of(from), some, Of(normalized), bands[b], epsilon);
             }
-            _backend.ScaleTo(Of(normalized), gamma(), Of(to), inner);
         });
+        TimesGamma(normalized, gamma, to, inner);
         if (_backward) (_normalized[node], _statistics[node]) = (normalized, (squares, squares));
         else
         {
@@ -937,7 +987,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void BandBackward(Tensor node, BandLinearOp bands, Slot d)
     {
         var x = node.Parents[0];
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         int height = bands.Channels * bands.Height, width = bands.Width, outWidth = bands.OutWidth, rows = _batch * height, size = node.Parents[1].Length;
         var each = bands.Bands().ToArray();
         ColumnBiasBackward(d, rows, outWidth, dBias);

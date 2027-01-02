@@ -82,6 +82,32 @@ public sealed record BandRmsNormOp(IReadOnlyList<int> Sizes, int Channels, int H
     public int Width { get; } = Sizes.Sum();
 }
 
+/// <summary>Attention along the width of images, each row apart. Parents: questions, keys, values. See <see cref="Tensor.Attention"/>.</summary>
+public sealed record AttentionOp(int Heads, int Channels, int Height, int Width, float? RotaryBase) : TensorOp
+{
+    /// <summary>Numbers of one head.</summary>
+    public int Size => Channels / Heads;
+
+    /// <summary>What a score is multiplied with.</summary>
+    public float Scale => (float)(1 / Math.Sqrt(Size));
+
+    /// <summary>The cosine and sine of each turn, for every pair of numbers of a head and then every place in a row. Empty without positions.</summary>
+    public float[] Turns()
+    {
+        if (RotaryBase is not { } rotary) return [];
+        var turns = new float[Size * Width];
+        for (int i = 0; i < turns.Length / 2; i++)
+        {
+            double angle = i % Width * Math.Pow(rotary, -2.0 * (i / Width) / Size);
+            (turns[2 * i], turns[2 * i + 1]) = ((float)Math.Cos(angle), (float)Math.Sin(angle));
+        }
+        return turns;
+    }
+}
+
+/// <summary>Every head of an image times its gate. Parents: input, gate.</summary>
+public sealed record GateHeadsOp(int Heads, int Channels, int Height, int Width) : TensorOp;
+
 /// <summary>A loss: one number, the mean over all elements. Parents: prediction, targets, weights.</summary>
 public abstract record LossOp : TensorOp;
 

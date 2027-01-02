@@ -12,6 +12,7 @@ public static partial class Net2Net
     {
         var (a, b) = (old.Shape, larger.Shape);
         if (old.GetType() != larger.GetType() || (a.KH, a.KW) != (b.KH, b.KW)) throw new ArgumentException($"A {old.GetType().Name} of {a.KH} x {a.KW} cannot fill a {larger.GetType().Name} of {b.KH} x {b.KW}.");
+        if (old.HasBias != larger.HasBias) throw new ArgumentException("One of the two layers has a bias and the other has none.");
         Check(@in, a.InC, b.InC);
         Check(@out, a.OutC, b.OutC);
         int taps = a.KH * a.KW;
@@ -22,7 +23,7 @@ public static partial class Net2Net
             Fill(old.Weight, larger.Weight, null, taps, @out, outsFirst: true, noise, rng);
         }
         else Fill(old.Weight, larger.Weight, @in, taps, @out, outsFirst: false, noise, rng);
-        Copy(old.Bias, larger.Bias, @out);
+        if (old.HasBias) Copy(old.Bias, larger.Bias, @out);
     }
 
     public static void Widen(ConvTranspose2DLayer old, ConvTranspose2DLayer larger, ChannelMap @in, ChannelMap @out, float noise, Xoshiro256StarStar rng)

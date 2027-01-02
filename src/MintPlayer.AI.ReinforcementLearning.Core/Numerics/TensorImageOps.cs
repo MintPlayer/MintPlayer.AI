@@ -13,15 +13,17 @@ public sealed partial class Tensor
     /// <c>Conv2D</c> with a 1x1 filter up to rounding, without first copying the image. <c>Conv2D</c> does not switch to it by itself: the
     /// order of the sums differs, and that would change the chess net.
     /// </summary>
-    public Tensor Conv1x1(Tensor weight, Tensor bias, int inC, int outC)
+    /// <param name="bias">Null for none. The layers around an attention usually have none.</param>
+    public Tensor Conv1x1(Tensor weight, Tensor? bias, int inC, int outC)
     {
         CheckRank2(this);
         if (inC < 1 || Cols % inC != 0) throw new ArgumentException($"Conv1x1 input cols {Cols} are not a multiple of {inC} channels.");
         if (weight.Rows != inC || weight.Cols != outC) throw new ArgumentException($"Conv1x1 weight must be [{inC},{outC}], got [{weight.Rows},{weight.Cols}].");
-        if (bias.Length != outC) throw new ArgumentException($"Conv1x1 bias length {bias.Length} != outC {outC}.");
+        if (bias is not null && bias.Length != outC) throw new ArgumentException($"Conv1x1 bias length {bias.Length} != outC {outC}.");
+        Tensor[] parents = bias is null ? [this, weight] : [this, weight, bias];
         int n = Rows, pixels = Cols / inC;
         var op = new ConvOp(new Conv2DShape(inC, 1, pixels, outC, 1, 1), Depthwise: false);
-        if (WithoutNumbers([n, outC * pixels], [this, weight, bias], op) is { } recorded) return recorded;
+        if (WithoutNumbers([n, outC * pixels], parents, op) is { } recorded) return recorded;
         float[] x = Data, w = weight.Data;
 
         var data = new float[checked(n * outC * pixels)];
@@ -29,12 +31,12 @@ public sealed partial class Tensor
         {
             int img = i / outC, oc = i % outC;
             var row = data.AsSpan(i * pixels, pixels);
-            row.Fill(bias.Data[oc]);
+            if (bias is not null) row.Fill(bias.Data[oc]);
             for (int ic = 0; ic < inC; ic++)
                 TensorPrimitives.MultiplyAdd(x.AsSpan((img * inC + ic) * pixels, pixels), w[ic * outC + oc], row, row);
         });
 
-        return MakeResult(data, [n, outC * pixels], [this, weight, bias], result => () =>
+        return MakeResult(data, [n, outC * pixels], parents, result => () =>
         {
             var d = result.Grad!;
             if (weight.NeedsGrad)
@@ -49,7 +51,7 @@ public sealed partial class Tensor
                     weight.Grad![i] += (float)sum;
                 });
             }
-            AccumulateChannelSums(bias, d, n, outC, pixels);
+            if (bias is not null) AccumulateChannelSums(bias, d, n, outC, pixels);
             if (NeedsGrad)
             {
                 EnsureGrad();

@@ -1,6 +1,5 @@
 using MintPlayer.AI.ReinforcementLearning.Core.Nn;
 using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
-using MintPlayer.AI.ReinforcementLearning.Core.Onnx;
 using MintPlayer.AI.ReinforcementLearning.Core.Random;
 
 namespace MintPlayer.AI.ReinforcementLearning.Tests.Networks;
@@ -14,21 +13,18 @@ public sealed record MixerNetShape(int[] In, int[] Out, int Channels = 4, int Mo
     public static readonly MixerNetShape Small = new([2, 5, 3], [3, 6, 4]);
 
     public int Bands => In.Length;
-    public int InputSize => Moments * In.Sum();
-    public int OutputSize => Moments * Out.Sum();
 }
 
 /// <summary>
 /// A network that divides a sound into bands and has only convolutions: gated layers with growing steps along the time, and a
 /// table over the bands. It is the example with which the operations of PLAN M78.1 to M78.3 are tested together, not the network of Mintbeats.
 /// </summary>
-public sealed class MixerNet
+public sealed class MixerNet : BandNet
 {
-    private readonly List<(string Name, IModule Layer)> _layers = [];
     private readonly BandLinearLayer _split, _join;
     private readonly (Conv2DLayer Time, WidthLinearLayer Bands)[] _blocks;
 
-    public MixerNet(MixerNetShape shape, Xoshiro256StarStar rng)
+    public MixerNet(MixerNetShape shape, Xoshiro256StarStar rng) : base(shape.Moments, shape.In, shape.Out)
     {
         Shape = shape;
         var (d, b, t) = (shape.Channels, shape.Bands, shape.Moments);
@@ -42,7 +38,7 @@ public sealed class MixerNet
 
     public MixerNetShape Shape { get; }
 
-    public Tensor Forward(Tensor sound)
+    public override Tensor Forward(Tensor sound)
     {
         var (d, b, t) = (Shape.Channels, Shape.Bands, Shape.Moments);
         var y = _split.Forward(sound).Reshape(sound.Rows, t * b, d).Reshape(sound.Rows, t * b * d).Permute([t, b, d], [2, 1, 0]);
@@ -53,30 +49,5 @@ public sealed class MixerNet
             y = y.Add(bands.Forward(y.Permute([d, b, t], [0, 2, 1])).Permute([d, t, b], [0, 2, 1]));
         }
         return _join.Forward(y.Permute([d, b, t], [2, 1, 0]));
-    }
-
-    public IEnumerable<(string Name, Tensor Tensor)> NamedParameters()
-        => _layers.SelectMany(l => l.Layer.Parameters().Zip(["weight", "bias"], (tensor, name) => ($"{l.Name}.{name}", tensor)));
-
-    public IEnumerable<Tensor> Parameters() => NamedParameters().Select(p => p.Tensor);
-
-    /// <summary>The network and its loss with a batch of one. The inputs are the sound, the right answer, and the weight of each number.</summary>
-    public (Tensor Loss, Tensor Output, Tensor[] Inputs) Record()
-    {
-        Tensor[] inputs = [Tensor.Zeros(1, Shape.InputSize), Tensor.Zeros(1, Shape.OutputSize), Tensor.Zeros(1, Shape.OutputSize)];
-        var output = Forward(inputs[0]);
-        return (output.L1Loss(inputs[1], inputs[2]), output, inputs);
-    }
-
-    public OnnxNetwork Onnx()
-    {
-        var (_, output, inputs) = Record();
-        return new(output, inputs[0], [1, Shape.Moments, Shape.In.Sum()], NamedParameters());
-    }
-
-    private T Layer<T>(string name, T layer) where T : IModule
-    {
-        _layers.Add((name, layer));
-        return layer;
     }
 }
