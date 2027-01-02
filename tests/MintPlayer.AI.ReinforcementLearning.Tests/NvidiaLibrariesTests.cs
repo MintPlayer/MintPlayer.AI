@@ -83,6 +83,9 @@ public class NvidiaLibrariesTests
         foreach (var options in new[] { all, all with { KeepEverything = true }, all with { LargestTable = 72 }, all with { LargestTable = 1 } })
         {
             using var trainer = new DeviceGraphTrainer(backend, loss, inputs, net.Parameters(), [], n, options);
+            // With 16 bits the libraries add up the gradient of a weight in 16 bits too, and at first the loss is made so large that it may not fit. Then
+            // a step is skipped and the loss made smaller. A learning rate of 0 finds that scale and changes no weight.
+            for (int s = 0; half && trainer.StepCount == 0 && s < 20; s++) trainer.Step(batch, 0f);
             results.Add(trainer.DebugGradients(batch).Gradients);
             BandNetTests.GradientsMatch(net, g, results[^1], gradientTolerance);
             using var forward = trainer.CreateForward(output, inputs[0], n, average: false);

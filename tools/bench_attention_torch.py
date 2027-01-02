@@ -1,13 +1,15 @@
 """The network of `graph-bench attention` in PyTorch, for the time and memory of one training step on the same card.
 
-    python tools/bench_attention_torch.py [half]
+    python tools/bench_attention_torch.py [half] [batch] [steps]
 
-It has the sizes of AttentionNetShape.Large in the tests: 62 bands, 517 moments, 5 blocks along time and bands, 4 heads of 32, batch 4.
+It has the sizes of AttentionNetShape.Large in the tests: 62 bands, 517 moments, 5 blocks along time and bands, 4 heads of 32, batch 4 unless given.
+PyTorch keeps more than the 6 GB of a small card can hold at batch 4; Windows then gives it ordinary memory, and a step takes many seconds.
 """
 import statistics, sys, time
 import torch, torch.nn as nn, torch.nn.functional as F
 
-D, HEADS, SIZE, MOMENTS, BLOCKS, WIDE, BATCH = 128, 4, 32, 517, 5, 4, 4
+D, HEADS, SIZE, MOMENTS, BLOCKS, WIDE = 128, 4, 32, 517, 5, 4
+BATCH, STEPS = ([int(a) for a in sys.argv[1:] if a.isdigit()] + [4, 12][sum(a.isdigit() for a in sys.argv[1:]):])[:2]
 BANDS = [4 * s for s, n in ((2, 24), (4, 12), (12, 8), (24, 8), (48, 8), (128, 1), (129, 1)) for _ in range(n)]
 half = 'half' in sys.argv
 
@@ -70,7 +72,7 @@ net = Net().cuda()
 optimizer, scaler = torch.optim.AdamW(net.parameters(), 1e-4, fused=True), torch.amp.GradScaler(enabled=half)
 x, target = torch.rand(BATCH, MOMENTS, sum(BANDS)).cuda(), torch.rand(BATCH, MOMENTS, sum(BANDS)).cuda()
 times = []
-for step in range(12):
+for step in range(STEPS):
     torch.cuda.synchronize()
     start = time.perf_counter()
     with torch.autocast('cuda', torch.float16, enabled=half):
@@ -83,5 +85,5 @@ for step in range(12):
     optimizer.zero_grad(set_to_none=True)
     loss.item()
     times.append((time.perf_counter() - start) * 1000)
-print(f'{sum(p.numel() for p in net.parameters()):,} weights, batch {BATCH}, {"16" if half else "32"} bits: {statistics.median(times[3:]):.0f} ms per step, '
+print(f'{sum(p.numel() for p in net.parameters()):,} weights, batch {BATCH}, {"16" if half else "32"} bits: {statistics.median(times[STEPS // 4:]):.0f} ms per step, '
       f'{torch.cuda.max_memory_allocated() / 2**30:.2f} GB in use, {torch.cuda.max_memory_reserved() / 2**30:.2f} GB taken')

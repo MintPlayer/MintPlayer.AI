@@ -170,6 +170,7 @@ public class AttentionTests
         var needs = new DeviceMemory(0, 0, 0, 0, 2 * gigabyte, 0);
         needs.Confirm(5 * gigabyte, 3 * gigabyte, 4);
         needs.Confirm(null, null, 4); // not known, as on a processor
+        new DeviceMemory(0, 0, 0, 0, 1000, 0).Confirm(4 * gigabyte, 5 * gigabyte, 4); // another program gave some back meanwhile
         Assert.Throws<InvalidOperationException>(() => needs.Confirm(5 * gigabyte, 4 * gigabyte, 4));
     }
 }

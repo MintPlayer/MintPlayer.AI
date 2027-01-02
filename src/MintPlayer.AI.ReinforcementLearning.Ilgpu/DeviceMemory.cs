@@ -32,7 +32,8 @@ public sealed record DeviceMemory(long Weights, long Gradients, long Moments, lo
     internal void Confirm(long? before, long? after, int batch)
     {
         const long small = 64L << 20; // other programs take and give back such amounts all the time
-        if (before is { } b && after is { } a && b - a < Total - Total / 10 - small)
+        long least = Total - Total / 10 - small;
+        if (least > 0 && before is { } b && after is { } a && b - a < least)
             throw new InvalidOperationException($"The device gave {In(Total)} for a batch of {batch}, but its free memory went from {In(b)} to {In(a)}, so a part of it is probably ordinary memory, which is many times as slow. Is another program using the card?");
     }
 }

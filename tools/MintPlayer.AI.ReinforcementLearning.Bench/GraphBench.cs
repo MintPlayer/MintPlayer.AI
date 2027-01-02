@@ -5,7 +5,7 @@ using MintPlayer.AI.ReinforcementLearning.Ilgpu;
 using MintPlayer.AI.ReinforcementLearning.Tests.Networks;
 
 /// <summary>
-/// <c>graph-bench [note|splitter|mixer|attention|memory] [folder of NVIDIA's libraries, or -] [full] [half]</c>: a training step on the graphics card, in time, in
+/// <c>graph-bench [note|splitter|mixer|attention|memory] [folder of NVIDIA's libraries, or -] [full] [half] [batch2]</c>: a training step on the graphics card, in time, in
 /// memory and per kernel. Run it with nothing else on the card.
 /// </summary>
 internal static class GraphBench
@@ -38,7 +38,7 @@ internal static class GraphBench
             var large = AttentionNetShape.Large();
             BandNet net = what is "mixer" ? new MixerNet(new(large.In, large.Out, large.Channels, large.Moments, 10), new Xoshiro256StarStar(1)) : new AttentionNet(large, new Xoshiro256StarStar(1));
             var (loss, _, inputs) = net.Record();
-            Measure(what, loss, inputs, net.Parameters(), [], 4, options);
+            Measure(what, loss, inputs, net.Parameters(), [], args.Contains("batch2") ? 2 : 4, options);
         }
     }
 
@@ -51,8 +51,10 @@ internal static class GraphBench
         {
             using var backend = new IlgpuBackend(preferCpu: false, profile);
             if (!backend.IsGpu) throw new InvalidOperationException("There is no graphics card here.");
+            long? free = backend.FreeMemory();
             using var trainer = new DeviceGraphTrainer(backend, loss, recorded, weights, statistics, batch, options);
             for (int s = 0; s < 3; s++) trainer.Step(inputs, 1e-4f);
+            if (!profile) Console.WriteLine($"{name}, batch {batch}: {trainer.Memory}\n  the card had {free / 1073741824.0:F2} GB free before, and {backend.FreeMemory() / 1073741824.0:F2} GB after three steps");
             if (profile) backend.TakeProfile();
             var times = new double[9];
             for (int s = 0; s < times.Length; s++)

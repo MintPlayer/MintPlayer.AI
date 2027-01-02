@@ -233,18 +233,26 @@ public sealed partial class IlgpuBackend
     }
 
     /// <summary>
-    /// All parts of a product at once. Every thread makes 4x4 results; a group is made as high as the matrix allows up
-    /// to 80 rows, because a group that sticks out calculates for nothing.
+    /// All parts of a product at once. Every thread makes 4x4 results, in groups of up to 80 x 64. Their size changes the time and not
+    /// the outcome, because each result is the same sum in the same order.
     /// </summary>
     internal void Product<TA, TB, TC, TLayout>(ArrayView1D<TA, D> a, ArrayView1D<TB, D> b, V bias, ArrayView1D<TC, D> c, TLayout layout, int parts)
         where TA : unmanaged, INumber<TA> where TB : unmanaged, INumber<TB> where TC : unmanaged, INumber<TC> where TLayout : unmanaged, IProductLayout
     {
         var kernel = Kernel((typeof(TLayout), typeof(TA), typeof(TB), typeof(TC)), acc => acc.LoadStreamKernel<ArrayView1D<TA, D>, ArrayView1D<TB, D>, V, ArrayView1D<TC, D>, TLayout, Index2D>(Product_Kernel<TA, TB, TC, TLayout>), _profile is null ? null : $"{typeof(TLayout).Name} {layout.Rows}x{layout.Cols}, {parts} parts");
-        int high = Math.Min(ProductRows / ProductTile, (layout.Rows + ProductTile - 1) / ProductTile), wide = Math.Min(ProductCols / ProductTile, (layout.Cols + ProductTile - 1) / ProductTile);
+        int high = Side(layout.Rows, ProductRows), wide = Side(layout.Cols, ProductCols);
         while (high * wide > _accelerator.MaxNumThreadsPerGroup)
             if (high > wide) high--; else wide--;
         var grid = new Index3D((layout.Cols + wide * ProductTile - 1) / (wide * ProductTile), (layout.Rows + high * ProductTile - 1) / (high * ProductTile), parts);
         kernel(new KernelConfig(grid, new Index3D(wide, high, 1)), a, b, bias, c, layout, new Index2D(wide, high));
+
+        // Threads along one side. What sticks out of the matrix is calculated for nothing: 128 rows are better two groups of 64 than two of 80.
+        // Every group also reads its numbers itself, which counts here as four threads more, so it is not made much smaller for a little waste.
+        static int Side(int size, int most)
+        {
+            int tiles = (size + ProductTile - 1) / ProductTile;
+            return Enumerable.Range(1, Math.Min(most / ProductTile, tiles)).OrderBy(n => (long)((tiles + n - 1) / n) * (n + 4)).ThenByDescending(n => n).First();
+        }
     }
 
     private static float Read<T>(ArrayView1D<T, D> view, int at) where T : unmanaged, INumber<T> => at >= 0 ? view[at].Value : 0f;

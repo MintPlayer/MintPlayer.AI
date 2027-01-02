@@ -5,7 +5,7 @@
 branch `m78-bands-attention-growth` · investigated by a three-agent sweep · builds on
 [`UNET_GRAPH_PRD.md`](UNET_GRAPH_PRD.md) (M77)*
 
-**Status: built, and checked on the processor (2027-01-02). What needs the card is still to do: S2, S3, S5, S6, the memory of rule 4 and all tests there.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
+**Status: built, and checked on the processor and on the card (2027-01-02). The rules of D4 that block the merge are met; the speed has an issue of its own, #96.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
 reading the code, and nothing was run. What was not checked says so.
 
 ## 1. Summary
@@ -474,7 +474,31 @@ their heads, in positions, or in the order of their axes look the same.
 | **S1** (2027-01-02, after M78.5 instead of before it) | Weak references to every recorded result of the note network, the U-Net and `MixerNet`, with a training graph and a graph for use, in 32 and in 16 bits: after compiling and a garbage collection **none is alive**. It took both: the dictionaries emptied, and no lambda that uses a tensor | §4.2 (1) is complete. The test stays (`RecordingTests`) |
 | **S4** (2027-01-02) | `Gelu` with formula 7.1.26 in double: at most 2.1e-7 off between −10 and 10, its gradient 7.0e-8. In 32 bits within the 1e-5 of the output | The formula stays, one for the processor and the card |
 | **S7** (2027-01-02, with the real writer instead of files by hand) | ONNX Runtime takes all planned steps in opset 17, for any batch, and gives the same within 1e-5; attention also with its rows in groups, down to one | §4.3 to §4.8 as planned |
-| **S8** (2027-01-02, without a card) | The network of rule 4 with 10.8 million weights and 62 bands of 8 to 516 numbers, 16 bits. **Batch 4: 4.02 GB for everything**, of which 3.77 for results and tables (0.12 for the tables). Batch 2: 2.13 GB. With everything kept: 6.17 and 3.20 GB | **Batch 4 stays**; the limit is 5.5 GB. The card has to confirm it |
+| **S8** (2027-01-02, without a card) | The network of rule 4 with 10.8 million weights and 62 bands of 8 to 516 numbers, 16 bits. **Batch 4: 4.02 GB for everything**, of which 3.77 for results and tables (0.12 for the tables). Batch 2: 2.13 GB. With everything kept: 6.17 and 3.20 GB | **Batch 4 stays**; the limit is 5.5 GB. The card confirms it: below |
+| **S2** (2027-01-02, on the card like all below) | Way A, a loop over the bands. Way B was not built. In a step with batch 4 and our own kernels the largest two groups of band products take 31 and 29 ms of 2,879; in `mixer` with cuBLAS all 340 products together 18.5 of 236 | Way A stays. That is less than the spike asked, because there is no comparison with B |
+| **S3** | `Permute`: 25 of 1,196 ms in `attention`, and the largest item in `mixer`, 40 of 236 ms, both with batch 4 and the libraries | It stays. A piece of attention is moved together first, so its products never read numbers that lie far apart |
+| **S5** | Batch 4, 16 bits, cuBLAS: products 575 ms, softmax 188, its way back 78, moving the pieces 76, of 1,196 ms. The products include those of the other layers. Only tables in 32 bits were measured | Tables in 32 bits. The ones in 16 bits would save 63 MB of 4 GB |
+| **S6** | The table below | The issue about speed is needed: #96 |
+
+**Rule 4, measured:** `attention` with batch 4 in 16 bits takes **4.04 GB**: the card had 5.01 GB free when the trainer was made, and 0.97 after three steps.
+
+**A whole step beside PyTorch** (2.11, cu128), 16 bits, RTX 3060 Laptop, middle of 9 steps, and of 9 for PyTorch:
+
+| | Batch 2 | | Batch 4 |
+|---|---|---|---|
+| PyTorch | 379 ms, 4.52 GB taken | 1 | did not finish 4 steps in 100 s; it seems to need more than the card has |
+| With cuBLAS | 602 ms, about 2.1 GB | 1.6 | 1,181 ms, 4.04 GB |
+| Our kernels | 1,319 ms, and **1,236** after the one round of D4 | 3.3 | 2,615 ms before that round |
+| `mixer` with cuBLAS and cuDNN | | | 224 ms |
+
+32 bits were not compared. The one round: the product kernel took blocks of 80 rows, so that 128 rows cost as much as 160. It now chooses blocks that waste less.
+That made the slowest kernel 28% faster, and the bits are the same.
+
+**All tests of the classes that this work touches pass on the card:** 134 with our kernels, and 150 with the libraries. They found two things, both solved:
+
+- The check after taking the memory refused a tiny network, because another test gave memory back at that moment. It now only judges amounts that matter (more than about 70 MB).
+- With the libraries in 16 bits, the gradient of a weight is added up in 16 bits, and did not fit at the scale with which a training starts. A training skips such a step
+  and halves the scale, so the test now lets the trainer find its scale first. The limits are unchanged.
 
 **More is made again than §4.10 planned.** The results of `RmsNorm`, `BandRmsNorm` and `GateHeads` also follow in one step from what their own way back
 keeps anyway, so they are not kept either. That is why batch 4 needs less than the 3.6 to 4.3 GB for the blocks that were calculated.
@@ -489,4 +513,4 @@ with and without noise; with and without `Apart`), 144 to 340 weights each, **no
 an L1 loss is a sign. The targets now keep a distance of 0.01; the limits of §7 were not touched.
 
 **The guard of M78.0**, made with the code of `master`, twice the same, on the CPU accelerator:
-`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`, as in M77. The finished branch gives the same on the CPU accelerator. The one on the card waits until the card is free.
+`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`, as in M77. The finished branch gives the same on the CPU accelerator. On the card it gives `92134D5BA6A0C5A6B5FB0D3294E4F9738368B884382F82963658BF3D59E2A6C7`, the same as `master` in M77.
