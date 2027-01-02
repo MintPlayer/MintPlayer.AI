@@ -36,7 +36,26 @@ def cut(seed, shape, at, count):
     return one_input(seed, shape, lambda x: x[:, at:at + count], at=at, count=count)
 
 
+def with_weights(seed, shape, sizes, operation, **settings):
+    """An operation with weights, in the layout of this library: everything above, and the gradient of each weight."""
+    torch.manual_seed(seed)
+    x, weights = leaf(2, *shape), {name: leaf(*size) for name, size in sizes.items()}
+    y = operation(x, **weights)
+    s = torch.randn_like(y)
+    (y * s).sum().backward()
+    return dict(shape=list(shape), x=numbers(x), seed=numbers(s), y=numbers(y), dx=numbers(x.grad), **settings,
+                **{name: numbers(w) for name, w in weights.items()}, **{'d' + name: numbers(w.grad) for name, w in weights.items()})
+
+
+def bands(seed, channels, height, ins, outs):
+    def operation(x, weight, bias):
+        parts, tables = x.split(ins, -1), weight.split([i * o for i, o in zip(ins, outs)])
+        return torch.cat([p @ w.reshape(i, o) for p, w, i, o in zip(parts, tables, ins, outs)], -1) + bias
+    return with_weights(seed, (channels, height, sum(ins)), dict(weight=(sum(i * o for i, o in zip(ins, outs)),), bias=(sum(outs),)), operation, ins=ins, outs=outs)
+
+
 golden = dict(
+    bands=[bands(21, 2, 3, [1, 4, 2, 7], [3, 3, 3, 3]), bands(22, 1, 4, [3, 3], [1, 6]), bands(23, 2, 2, [5, 5, 5], [5, 5, 5])],
     permute=[permute(1, (3, 4), (1, 0)), permute(2, (3, 4, 5), (0, 2, 1)), permute(3, (3, 4, 5), (2, 0, 1)), permute(4, (2, 3, 4, 5), (3, 1, 0, 2))],
     slice=[cut(11, (4, 3, 5), 0, 2), cut(12, (4, 3, 5), 2, 2), cut(13, (5, 2, 3), 1, 3)],
 )

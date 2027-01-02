@@ -31,6 +31,70 @@ public class BandOpsTests
         ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "dx"), x.Grad!, 1e-6, "input gradient");
     }
 
+    /// <summary>An operation with weights: its output, and the gradients of its input and of each weight.</summary>
+    private static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor[], Tensor> operation, params string[] names)
+    {
+        var weights = names.Select(name => ConvGoldenTests.Floats(g, name)).Select(w => new Tensor(w, w.Length) { RequiresGrad = true }).ToArray();
+        MatchesPyTorch(g, (x, shape) => operation(x, shape, weights));
+        foreach (var (name, weight) in names.Zip(weights)) ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "d" + name), weight.Grad!, 1e-5, name + " gradient");
+    }
+
+    // ── BandLinear (#89) ──
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void BandLinear_matches_PyTorch(int index)
+    {
+        var g = Golden.GetProperty("bands")[index];
+        MatchesPyTorch(g, (x, s, w) => x.BandLinear(w[0], w[1], Integers(g, "ins"), Integers(g, "outs"), s[0], s[1]), "weight", "bias");
+    }
+
+    [Theory]
+    [InlineData(new[] { 1, 5, 2 }, new[] { 4, 4, 4 })]
+    [InlineData(new[] { 2, 2, 2, 2 }, new[] { 2, 2, 2, 2 })]
+    [InlineData(new[] { 1, 1, 1, 1, 1, 1, 1, 1 }, new[] { 1, 2, 3, 1, 2, 3, 1, 90 })] // more bands than one Concat takes, and a wide one
+    public void BandLinear(int[] inSizes, int[] outSizes)
+    {
+        var (a, bands) = (new Conv1x1Layer(C, 4, H, W, Rng()), new BandLinearLayer(4, H, inSizes, outSizes, Rng(8)));
+        OnDeviceAndInOnnx(x => bands.Forward(a.Forward(x).Tanh()), [4, H, outSizes.Sum()], Named(a, bands));
+    }
+
+    [Fact]
+    public void BandLinear_with_38_bands_of_516_columns_and_fewer()
+    {
+        // Joining 38 parts in groups of 6 takes two rounds, with one part left over. There and back, as in a splitter.
+        int[] sizes = [.. Enumerable.Range(0, 37).Select(i => 1 + i % 3), 516], same = [.. Enumerable.Repeat(4, 38)];
+        var (wide, there, back) = (new WidthLinearLayer(C, H, W, sizes.Sum(), Rng()), new BandLinearLayer(C, H, sizes, same, Rng(8)), new BandLinearLayer(C, H, same, [.. Enumerable.Repeat(2, 38)], Rng(9)));
+        OnDeviceAndInOnnx(x => back.Forward(there.Forward(wide.Forward(x)).Tanh()), [C, H, 76], Named(wide, there, back));
+    }
+
+    [Fact]
+    public void One_band_is_a_WidthLinear()
+    {
+        var layer = new WidthLinearLayer(C, H, W, 5, Rng());
+        var flat = new Tensor(layer.Weight.Data, layer.Weight.Length) { RequiresGrad = true };
+        var (x, x2) = (Input(), Input());
+        var (y, y2) = (layer.Forward(x), x2.BandLinear(flat, layer.Bias, [W], [5], C, H));
+        Assert.Equal(y.Data, y2.Data);
+        y.Square().Sum().Backward();
+        y2.Square().Sum().Backward();
+        Assert.Equal(x.Grad, x2.Grad);
+        Assert.Equal(layer.Weight.Grad, flat.Grad);
+
+        Tensor Input() => new([.. Enumerable.Range(0, 2 * C * H * W).Select(i => i * 0.01f - 1f)], 2, C * H * W) { RequiresGrad = true };
+    }
+
+    [Fact]
+    public void Each_band_starts_as_a_layer_of_its_own_size()
+    {
+        var layer = new BandLinearLayer(1, 1, [1, 400], [50, 50], Rng());
+        Assert.InRange(layer.Weight.Data[..50].Max(Math.Abs), 0.5f, 1f);
+        Assert.InRange(layer.Weight.Data[50..].Max(Math.Abs), 0.049f, 0.05f);
+        Assert.InRange(layer.Bias.Data[50..].Max(Math.Abs), 0.03f, 0.05f);
+    }
+
     // ── Permute and Reshape (#87) ──
 
     [Theory]

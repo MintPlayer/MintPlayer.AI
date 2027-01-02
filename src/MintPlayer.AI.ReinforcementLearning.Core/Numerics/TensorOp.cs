@@ -49,6 +49,24 @@ public sealed record ChannelOffsetOp(int Channels, int Height, int Width) : Tens
 /// <summary>A matrix along the width of an image, the same for every channel and row. Parents: input, weight, bias.</summary>
 public sealed record WidthLinearOp(int Channels, int Height, int Width, int OutWidth) : TensorOp;
 
+/// <summary>A matrix for each band along the width of an image, the same for every channel and row. Parents: input, weight (the matrices behind each other), bias.</summary>
+public sealed record BandLinearOp(IReadOnlyList<int> InSizes, IReadOnlyList<int> OutSizes, int Channels, int Height) : TensorOp
+{
+    public int Width { get; } = InSizes.Sum();
+    public int OutWidth { get; } = OutSizes.Sum();
+
+    /// <summary>Each band: its sizes, and where it begins in a row that goes in, in one that comes out, and in the weight.</summary>
+    public IEnumerable<(int In, int Out, int InAt, int OutAt, int WeightAt)> Bands()
+    {
+        int inAt = 0, outAt = 0, weightAt = 0;
+        for (int i = 0; i < InSizes.Count; i++)
+        {
+            yield return (InSizes[i], OutSizes[i], inAt, outAt, weightAt);
+            (inAt, outAt, weightAt) = (inAt + InSizes[i], outAt + OutSizes[i], weightAt + InSizes[i] * OutSizes[i]);
+        }
+    }
+}
+
 /// <summary>Normalization per example and group of channels. Parents: input, gamma, beta.</summary>
 public sealed record GroupNormOp(int Groups, int Channels, int Pixels, float Epsilon) : TensorOp;
 

@@ -295,7 +295,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Trained(parents[1]);
                 break;
-            case WidthLinearOp:
+            case WidthLinearOp or BandLinearOp:
                 Data(parents[0]);
                 Trained(parents[1]);
                 Trained(parents[2]);
@@ -482,6 +482,24 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 }
                 break;
             }
+            case BandLinearOp bands:
+            {
+                var (weight, bias, height, each) = (Weight(node.Parents[1]), Weight(node.Parents[2]), bands.Channels * bands.Height, bands.Bands().ToArray());
+                int width = bands.Width, outWidth = bands.OutWidth;
+                var narrow = _nvidia is null ? null : Narrowed(weight, node.Parents[1].Length);
+                _steps.Add(() =>
+                {
+                    foreach (var b in each)
+                    {
+                        var (x1, y1) = (Of(from).Behind(b.InAt), Of(to).Behind(b.OutAt));
+                        if (_nvidia is null) _backend.Product(x1, Plain(weight().SubView(b.WeightAt, b.In * b.Out)), bias(), y1, new BandLayout(height, b.Out, b.In, width, b.Out, 1, outWidth), _batch);
+                        else _nvidia.Product((Weights(weight, narrow).Behind(b.WeightAt), false, b.Out, 0), (x1, false, width, 0), (y1, outWidth, 0), b.Out, _batch * height, b.In, 1);
+                    }
+                    _backend.AddOffset(Of(to), bias(), Of(to), height, outWidth);
+                });
+                if (narrow is not null) Release(narrow);
+                break;
+            }
             case WidthLinearOp wide:
             {
                 var (weight, bias, height) = (Weight(node.Parents[1]), Weight(node.Parents[2]), wide.Channels * wide.Height);
@@ -661,6 +679,9 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             case WidthLinearOp wide:
                 WideBackward(node, wide, d);
                 break;
+            case BandLinearOp bands:
+                BandBackward(node, bands, d);
+                break;
             case GroupNormOp norm:
                 GroupBackward(node, norm, d);
                 break;
@@ -732,14 +753,8 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         int height = wide.Channels * wide.Height, width = wide.Width, outWidth = wide.OutWidth, size = width * outWidth;
 
-        int rows = _batch * height, perPart = (int)Math.Ceiling(Math.Sqrt(rows));
-        var sums = Allocate((long)(rows + perPart - 1) / perPart * outWidth);
-        _steps.Add(() =>
-        {
-            _backend.SumColumns(Of(d), View(sums), outWidth, perPart);
-            _backend.SumParts(Plain(View(sums)), dBias);
-        });
-        Release(sums);
+        int rows = _batch * height;
+        ColumnBiasBackward(d, rows, outWidth, dBias);
 
         if (_nvidia is not null)
         {
@@ -776,6 +791,76 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 if (narrow is not null) Release(narrow);
             }
             else _steps.Add(() => _backend.Product(Of(d), Plain(weight()), dBias, Of(to), back, _batch));
+            Give(x, to);
+        }
+        Release(d);
+    }
+
+    /// <summary>The sum of a gradient per column.</summary>
+    private void ColumnBiasBackward(Slot d, int rows, int width, V dBias)
+    {
+        int perPart = (int)Math.Ceiling(Math.Sqrt(rows));
+        var sums = Allocate((long)(rows + perPart - 1) / perPart * width);
+        _steps.Add(() =>
+        {
+            _backend.SumColumns(Of(d), View(sums), width, perPart);
+            _backend.SumParts(Plain(View(sums)), dBias);
+        });
+        Release(sums);
+    }
+
+    private void BandBackward(Tensor node, BandLinearOp bands, Slot d)
+    {
+        var x = node.Parents[0];
+        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        int height = bands.Channels * bands.Height, width = bands.Width, outWidth = bands.OutWidth, rows = _batch * height, size = node.Parents[1].Length;
+        var each = bands.Bands().ToArray();
+        ColumnBiasBackward(d, rows, outWidth, dBias);
+
+        if (_nvidia is not null)
+        {
+            var sum = Numbers(size);
+            _steps.Add(() =>
+            {
+                foreach (var b in each)
+                    _nvidia.Product((Of(d).Behind(b.OutAt), false, outWidth, 0), (Of(from).Behind(b.InAt), true, width, 0), (Of(sum).Behind(b.WeightAt), b.Out, 0), b.Out, b.In, rows, 1);
+                _backend.Convert(Of(sum), Plain(dWeight));
+            });
+            Release(sum);
+        }
+        else
+        {
+            // The bands use the same place one after the other.
+            var cut = each.Select(b => Pieces(b.In, b.Out, height)).ToArray();
+            var parts = Allocate(each.Zip(cut, (b, c) => (long)_batch * c.Pieces * b.In * b.Out).Max());
+            _steps.Add(() =>
+            {
+                foreach (var (b, (pieces, chunk)) in each.Zip(cut))
+                {
+                    var some = Plain(View(parts).SubView(0, _batch * pieces * b.In * b.Out));
+                    _backend.Product(Of(from).Behind(b.InAt), Of(d).Behind(b.OutAt), dBias, some,
+                        new StridedLayout(b.In, b.Out, height, 1, width, height * width, outWidth, 1, height * outWidth, b.In * b.Out, bias: false, pieces, chunk), _batch * pieces);
+                    _backend.SumParts(some, dWeight.SubView(b.WeightAt, b.In * b.Out));
+                }
+            });
+            Release(parts);
+        }
+        Done(x);
+
+        if (NeedsGradient(x))
+        {
+            var to = Allocate(x);
+            var narrow = _nvidia is null ? null : Narrowed(weight, size);
+            _steps.Add(() =>
+            {
+                foreach (var b in each)
+                {
+                    var (d1, x1) = (Of(d).Behind(b.OutAt), Of(to).Behind(b.InAt));
+                    if (_nvidia is null) _backend.Product(d1, Plain(weight().SubView(b.WeightAt, b.In * b.Out)), dBias, x1, new BandLayout(height, b.In, b.Out, outWidth, 1, b.Out, width), _batch);
+                    else _nvidia.Product((Weights(weight, narrow).Behind(b.WeightAt), true, b.Out, 0), (d1, false, outWidth, 0), (x1, width, 0), b.In, rows, b.Out, 1);
+                }
+            });
+            if (narrow is not null) Release(narrow);
             Give(x, to);
         }
         Release(d);

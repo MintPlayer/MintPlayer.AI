@@ -86,6 +86,31 @@ public sealed class WidthLinearLayer(int channels, int height, int width, int ou
 }
 
 /// <summary>
+/// A fully connected layer of its own for each band of columns, such as the tones of a sound in bands of unequal width. The
+/// weight has the [in, out] of every band behind each other, and each starts as a <c>Linear</c> of PyTorch of that size.
+/// </summary>
+public sealed class BandLinearLayer : IModule
+{
+    private readonly int _channels, _height;
+    private readonly int[] _inSizes, _outSizes;
+
+    public BandLinearLayer(int channels, int height, int[] inSizes, int[] outSizes, Xoshiro256StarStar rng)
+    {
+        (_channels, _height, _inSizes, _outSizes) = (channels, height, [.. inSizes], [.. outSizes]);
+        Weight = Joined([.. inSizes.Zip(outSizes, (@in, @out) => ConvLayer.Uniform(rng, @in, @in * @out))]);
+        Bias = Joined([.. inSizes.Zip(outSizes, (@in, @out) => ConvLayer.Uniform(rng, @in, @out))]);
+
+        static Tensor Joined(Tensor[] parts) => new([.. parts.SelectMany(p => p.Data)], parts.Sum(p => p.Length)) { RequiresGrad = true };
+    }
+
+    public Tensor Weight { get; }
+    public Tensor Bias { get; }
+
+    public Tensor Forward(Tensor input) => input.BandLinear(Weight, Bias, _inSizes, _outSizes, _channels, _height);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+}
+
+/// <summary>
 /// Normalization per example and group of channels (PyTorch's <c>GroupNorm</c>), for batches too small for
 /// <see cref="BatchNorm2D"/>. With one group it takes the whole image together, with as many groups as channels each apart.
 /// </summary>

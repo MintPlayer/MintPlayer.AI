@@ -4,6 +4,12 @@ using D = ILGPU.Stride1D.Dense;
 
 namespace MintPlayer.AI.ReinforcementLearning.Ilgpu;
 
+internal static class Views
+{
+    /// <summary>The view without its first numbers.</summary>
+    public static ArrayView1D<T, D> Behind<T>(this ArrayView1D<T, D> view, long at) where T : unmanaged => view.SubView(at, view.Length - at);
+}
+
 // The kernels of the operations that a network with bands needs (PLAN M78).
 public sealed partial class IlgpuBackend
 {
@@ -37,6 +43,22 @@ public sealed partial class IlgpuBackend
             int example = place / Size, at = place % Size, c = at / _size3, b = c / _size2;
             return example * Size + b / _size1 * _step0 + b % _size1 * _step1 + c % _size2 * _step2 + at % _size3 * _step3;
         }
+    }
+
+    /// <summary>
+    /// The product of some columns of a with the matrix b, into some columns of c: between two rows of a and of c lie numbers of
+    /// other bands. A part is an image of <paramref name="rows"/> rows.
+    /// </summary>
+    internal readonly struct BandLayout(int rows, int cols, int red, int aStride, int bRow, int bCol, int cStride) : IProductLayout
+    {
+        private readonly int _red = red, _aStride = aStride, _bRow = bRow, _bCol = bCol, _cStride = cStride;
+        public int Rows { get; } = rows;
+        public int Cols { get; } = cols;
+        public int Reduction(int part) => _red;
+        public int A(int part, int row, int k) => (part * Rows + row) * _aStride + k;
+        public int B(int part, int k, int col) => k * _bRow + col * _bCol;
+        public float Start(ArrayView1D<float, D> bias, int row) => 0f;
+        public int Target(int part, int row, int col) => (part * Rows + row) * _cStride + col;
     }
 
     internal void Permute<T>(ArrayView1D<T, D> from, ArrayView1D<T, D> to, AxisOrder axes) where T : unmanaged, INumber<T>

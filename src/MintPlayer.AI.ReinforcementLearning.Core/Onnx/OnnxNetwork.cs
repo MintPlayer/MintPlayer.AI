@@ -77,6 +77,9 @@ public sealed class OnnxNetwork
                     Keep(tensor.Parents[1], [wide.OutWidth, wide.Width], turned: true);
                     Keep(tensor.Parents[2], [wide.OutWidth]);
                     break;
+                case BandLinearOp:
+                    foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [t.Length]);
+                    break;
                 case GroupNormOp norm:
                     foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [norm.Channels]);
                     break;
@@ -125,6 +128,7 @@ public sealed class OnnxNetwork
                 ConvTransposeOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
                 ConcatOp c => [c.ChannelsA + c.ChannelsB, c.Height, c.Width],
                 WidthLinearOp wide => [wide.Channels, wide.Height, wide.OutWidth],
+                BandLinearOp bands => [bands.Channels, bands.Height, bands.OutWidth],
                 SliceOp slice => [slice.Count, slice.Height, slice.Width],
                 ReshapeOp reshape => [.. reshape.Shape],
                 PermuteOp permute => [.. permute.Order.Select(axis => permute.Shape[axis])],
@@ -137,6 +141,9 @@ public sealed class OnnxNetwork
                     break;
                 case SliceOp slice:
                     Cut(values[tensor], read[tensor.Parents[0]], slice.From, slice.Count, axis: 1);
+                    break;
+                case BandLinearOp bands:
+                    Bands(tensor, bands, read);
                     break;
                 case WidthLinearOp:
                     Wide(tensor, read);
@@ -183,6 +190,39 @@ public sealed class OnnxNetwork
             Add("Slice", output, [input, $"{output}_from", $"{output}_to", $"{output}_axis"]);
         }
 
+        void Bands(Tensor tensor, BandLinearOp op, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            var parts = new List<string>();
+            foreach (var b in op.Bands())
+            {
+                string part = $"{y}_band{parts.Count}";
+                Cut($"{part}_in", values[tensor.Parents[0]], b.InAt, b.In, axis: 3);
+                Cut($"{part}_flat", values[tensor.Parents[1]], b.WeightAt, b.In * b.Out, axis: 0);
+                constants.Add(Sizes($"{part}_sizes", b.In, b.Out));
+                Add("Reshape", $"{part}_weight", [$"{part}_flat", $"{part}_sizes"]);
+                Add("MatMul", part, [$"{part}_in", $"{part}_weight"]);
+                parts.Add(part);
+            }
+            Joined($"{y}_product", parts, axis: 3);
+            Add("Add", y, [$"{y}_product", values[tensor.Parents[2]]]);
+        }
+
+        // A graphics chip takes only so many inputs in one step (WebGPU refused 62), so many parts are joined in several.
+        void Joined(string output, List<string> parts, int axis)
+        {
+            const int most = 6;
+            for (int round = 0; parts.Count > most; round++)
+                parts = [.. parts.Chunk(most).Select((some, i) => some.Length == 1 ? some[0] : Join($"{output}_{round}_{i}", some))];
+            Join(output, parts);
+
+            string Join(string name, IEnumerable<string> some)
+            {
+                Add("Concat", name, [.. some], new ProtoMessage().Text(1, "axis").Int(20, 2).Int(3, axis));
+                return name;
+            }
+        }
+
         void Groups(Tensor tensor, GroupNormOp norm, int[] shape, Dictionary<Tensor, string> values)
         {
             // GroupNormalization came after this opset: normalize every group as if it were a channel. A size of 0 means: as it was.
@@ -214,6 +254,7 @@ public sealed class OnnxNetwork
             ConvTransposeOp { Shape: var s } => [s.InC, s.InH, s.InW],
             ConcatOp c => [c.ChannelsA, c.Height, c.Width],
             WidthLinearOp wide => [wide.Channels, wide.Height, wide.Width],
+            BandLinearOp bands => [bands.Channels, bands.Height, bands.Width],
             SliceOp slice => [slice.Channels, slice.Height, slice.Width],
             ChannelOffsetOp offset => [offset.Channels, offset.Height, offset.Width],
             BatchNormOp norm => Channels(norm.Channels),
