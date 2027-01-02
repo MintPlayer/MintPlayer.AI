@@ -40,6 +40,14 @@ root cause: `docs/prd/polyglot-pilot/POLYGLOT_TOPLEVEL_RECORD_BUG.md`. Never loo
 working copy still has `*_solver.ts` files from an older version. Build once with the takeover flag:
 `dotnet build src/MintPlayer.AI.ReinforcementLearning.Environments -p:PolyglotAdopt=true`. A fresh clone does not need it.
 
+## Running the tests: never without a filter
+
+- **A bare `dotnet test` also runs the `Slow` tests**, which train whole agents (CartPole with three seeds, 2048, Rush Hour).
+  On 2027-01-02 such a run was stopped after 24 minutes without having finished; the test step of CI took 2.5.
+- While working: only the classes that the change touches, `--filter "FullyQualifiedName~SomeTests"`.
+- All of them, as CI does: `dotnet test -c Release --filter "Category!=Slow&Category!=Determinism"`.
+- No output for minutes with a busy processor means slow tests, or one that hangs. Look which; do not wait.
+
 ## Stopping a `dotnet run` host
 
 `dotnet run` is a runner that spawns the app (`<App>.exe`) as a child. To stop it, kill the runner's whole

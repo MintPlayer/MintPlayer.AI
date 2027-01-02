@@ -21,8 +21,15 @@ public interface IGrowableTrunkNet<TSelf> where TSelf : IGrowableTrunkNet<TSelf>
 /// Function-preserving architecture-growth primitives (Chen et al. 2016), shared by the nets that grow mid-training
 /// (<see cref="DuelingQNet"/>, <see cref="PolicyValueNet"/>): both are a plain ReLU trunk feeding one or more output
 /// heads, so the growth math is identical and lives here once.
+/// <para>
+/// For networks of convolutions, each <c>Widen</c> with a <see cref="ChannelMap"/> fills one layer of a larger network, which has been
+/// made already, with what the same layer of the smaller one knows. Without noise the larger network gives what the smaller one
+/// gave, except for rounding. Copies that are equal stay equal for ever, because they get equal gradients. So give a little noise (0.05
+/// works): so much, as a part of itself, does each weight of a copied channel differ from the first. The outcome depends on the seed
+/// only, so that the weights and their running average can be grown alike. The moments of an optimizer do not grow: start them again.
+/// </para>
 /// </summary>
-public static class Net2Net
+public static partial class Net2Net
 {
     /// <summary>
     /// Net2WiderNet: fill <paramref name="newTrunk"/> (already built with the wider <paramref name="newHidden"/>

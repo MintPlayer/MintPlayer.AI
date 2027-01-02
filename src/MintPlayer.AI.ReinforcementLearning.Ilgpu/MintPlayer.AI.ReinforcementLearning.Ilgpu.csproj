@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="MintPlayer.AI.ReinforcementLearning.Tests" />
+    <InternalsVisibleTo Include="MintPlayer.AI.ReinforcementLearning.Bench" />
     <!-- ILGPU makes its launchers in an assembly of this name; without this the types that a kernel takes must be public. -->
     <InternalsVisibleTo Include="ILGPURuntime" />
   </ItemGroup>

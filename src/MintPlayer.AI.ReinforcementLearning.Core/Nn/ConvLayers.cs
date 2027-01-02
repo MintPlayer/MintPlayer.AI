@@ -17,15 +17,16 @@ public interface IHasBuffers
 /// The convolution layers of a network that is trained with labels. Weights and biases start as in PyTorch: uniform
 /// within ±1/√(inputs of one output).
 /// </summary>
-public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor bias) : IModule
+public abstract class ConvLayer(Conv2DShape shape, Tensor weight, Tensor? bias) : IModule
 {
     public Conv2DShape Shape { get; } = shape;
     public Tensor Weight { get; } = weight;
-    public Tensor Bias { get; } = bias;
+    public bool HasBias => bias is not null;
+    public Tensor Bias => bias ?? throw new InvalidOperationException("This layer was made without a bias.");
 
     public abstract Tensor Forward(Tensor input);
 
-    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+    public IEnumerable<Tensor> Parameters() => bias is null ? [Weight] : [Weight, bias];
 
     protected internal static Tensor Uniform(Xoshiro256StarStar rng, int inputs, params int[] shape)
     {
@@ -52,10 +53,10 @@ public sealed class DepthwiseConv2DLayer(Conv2DShape shape, Xoshiro256StarStar r
 }
 
 /// <summary>Mixes the channels of each pixel. Weight [inC, outC].</summary>
-public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshiro256StarStar rng)
-    : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), Uniform(rng, inC, outC))
+public sealed class Conv1x1Layer(int inC, int outC, int height, int width, Xoshiro256StarStar rng, bool bias = true)
+    : ConvLayer(new Conv2DShape(inC, height, width, outC, 1, 1), Uniform(rng, inC, inC, outC), bias ? Uniform(rng, inC, outC) : null)
 {
-    public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, Bias, Shape.InC, Shape.OutC);
+    public override Tensor Forward(Tensor input) => input.Conv1x1(Weight, HasBias ? Bias : null, Shape.InC, Shape.OutC);
 }
 
 /// <summary>
@@ -86,16 +87,60 @@ public sealed class WidthLinearLayer(int channels, int height, int width, int ou
 }
 
 /// <summary>
+/// A fully connected layer of its own for each band of columns, such as the tones of a sound in bands of unequal width. The
+/// weight has the [in, out] of every band behind each other, and each starts as a <c>Linear</c> of PyTorch of that size.
+/// </summary>
+public sealed class BandLinearLayer : IModule
+{
+    private readonly int _channels, _height;
+    private readonly int[] _inSizes, _outSizes;
+
+    public BandLinearLayer(int channels, int height, int[] inSizes, int[] outSizes, Xoshiro256StarStar rng)
+    {
+        (_channels, _height, _inSizes, _outSizes) = (channels, height, [.. inSizes], [.. outSizes]);
+        Weight = Joined([.. inSizes.Zip(outSizes, (@in, @out) => ConvLayer.Uniform(rng, @in, @in * @out))]);
+        Bias = Joined([.. inSizes.Zip(outSizes, (@in, @out) => ConvLayer.Uniform(rng, @in, @out))]);
+
+        static Tensor Joined(Tensor[] parts) => new([.. parts.SelectMany(p => p.Data)], parts.Sum(p => p.Length)) { RequiresGrad = true };
+    }
+
+    public Tensor Weight { get; }
+    public Tensor Bias { get; }
+
+    public Tensor Forward(Tensor input) => input.BandLinear(Weight, Bias, _inSizes, _outSizes, _channels, _height);
+    public IEnumerable<Tensor> Parameters() => [Weight, Bias];
+}
+
+/// <summary>
 /// Normalization per example and group of channels (PyTorch's <c>GroupNorm</c>), for batches too small for
 /// <see cref="BatchNorm2D"/>. With one group it takes the whole image together, with as many groups as channels each apart.
 /// </summary>
 public sealed class GroupNorm(int groups, int channels, float eps = 1e-5f) : IModule
 {
+    public int Groups => groups;
     public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
     public Tensor Beta { get; } = new(new float[channels], channels) { RequiresGrad = true };
 
     public Tensor Forward(Tensor input) => input.GroupNorm(Gamma, Beta, groups, eps);
     public IEnumerable<Tensor> Parameters() => [Gamma, Beta];
+}
+
+/// <summary>Root mean square normalization over the channels of each place, with one gamma for each channel. See <see cref="Tensor.RmsNorm"/>.</summary>
+public sealed class RmsNorm(int channels, int height, int width, float eps = 1e-12f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.RmsNorm(Gamma, channels, height, width, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma];
+}
+
+/// <summary>The same along the width, for each band of columns apart, with one gamma for each column. See <see cref="Tensor.BandRmsNorm"/>.</summary>
+public sealed class BandRmsNorm(int channels, int height, int[] sizes, float eps = 1e-12f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, sizes.Sum()).Data, sizes.Sum()) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.BandRmsNorm(Gamma, sizes, channels, height, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma];
 }
 
 /// <summary>

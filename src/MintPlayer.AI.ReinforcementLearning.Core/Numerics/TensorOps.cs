@@ -10,6 +10,7 @@ public sealed partial class Tensor
     private static readonly MulOp MulDescription = new();
     private static readonly SigmoidOp SigmoidDescription = new();
     private static readonly TanhOp TanhDescription = new();
+    private static readonly GeluOp GeluDescription = new();
 
     /// <summary>[m,k] · [k,n] → [m,n]</summary>
     public Tensor MatMul(Tensor other)
@@ -41,6 +42,7 @@ public sealed partial class Tensor
     public Tensor Add(Tensor other)
     {
         CheckSameShape(this, other);
+        if (WithoutNumbers(Shape, [this, other], AddDescription) is { } recorded) return recorded;
         var data = new float[Length];
         Backend.Current.Zip(BinaryOp.Add, Data, other.Data, data);
 
@@ -95,6 +97,7 @@ public sealed partial class Tensor
     public Tensor Mul(Tensor other)
     {
         CheckSameShape(this, other);
+        if (WithoutNumbers(Shape, [this, other], MulDescription) is { } recorded) return recorded;
         var data = new float[Length];
         Backend.Current.Zip(BinaryOp.Mul, Data, other.Data, data);
 
@@ -132,11 +135,22 @@ public sealed partial class Tensor
     public Tensor Relu() => MapOp(UnaryOp.Relu);
     public Tensor Tanh() => MapOp(UnaryOp.Tanh);
     public Tensor Sigmoid() => MapOp(UnaryOp.Sigmoid);
+    /// <summary>x · Φ(x), the exact form (PyTorch's default), not the one with a tangent.</summary>
+    public Tensor Gelu() => MapOp(UnaryOp.Gelu);
     public Tensor Exp() => MapOp(UnaryOp.Exp);
     public Tensor Log() => MapOp(UnaryOp.Log);
 
     private Tensor MapOp(UnaryOp op)
     {
+        TensorOp? description = op switch
+        {
+            UnaryOp.Relu => ReluDescription,
+            UnaryOp.Sigmoid => SigmoidDescription,
+            UnaryOp.Tanh => TanhDescription,
+            UnaryOp.Gelu => GeluDescription,
+            _ => null,
+        };
+        if (description is not null && WithoutNumbers(Shape, [this], description) is { } recorded) return recorded;
         var data = new float[Length];
         Backend.Current.Map(op, Data, data);
 
@@ -144,13 +158,7 @@ public sealed partial class Tensor
         {
             EnsureGrad();
             Backend.Current.MapBackward(op, Data, result.Data, result.Grad!, Grad!);
-        }, op switch
-        {
-            UnaryOp.Relu => ReluDescription,
-            UnaryOp.Sigmoid => SigmoidDescription,
-            UnaryOp.Tanh => TanhDescription,
-            _ => null,
-        });
+        }, description);
     }
 
     /// <summary>Elementwise clamp; gradient flows only where the input was strictly inside the range.</summary>
@@ -322,11 +330,13 @@ public sealed partial class Tensor
         if (expected != Length)
             throw new ArgumentException($"Cannot reshape {Length} elements to ({string.Join('x', shape)}).");
 
+        var op = shape.Length > 1 && shape[0] == Shape[0] ? new ReshapeOp([.. shape[1..]]) : null;
+        if (op is not null && WithoutNumbers(shape, [this], op) is { } recorded) return recorded;
         return MakeResult(Data, shape, [this], result => () =>
         {
             EnsureGrad();
             Backend.Current.AddInto(Grad!, result.Grad!);
-        });
+        }, op);
     }
 
     private static void AccumulateGrad(Tensor tensor, float[] grad)

@@ -14,7 +14,7 @@ those are the reason that it exists.
 |---|---|---|
 | **Speed** (note network, batch 16, RTX 3060 Laptop) | 0.32 s per step in half precision, 0.40 s with TF32, 0.49 s in full 32 bits | 0.65 s as it comes. **With NVIDIA's libraries as an option about the same as PyTorch:** 0.37 s in half precision, 0.42 s with TF32, 0.49 s in 32 bits. All with a cool card; in a run of hours it slows down |
 | **Memory** (the same step) | 2.2 GB in half precision, 3.7 GB in full | 1.9 GB and 3.7 GB for the intermediate results |
-| **What trains on the GPU** | practically anything | networks of the operations that have kernels here, which now cover a U-Net; `DeviceGraphTrainer` refuses others beforehand |
+| **What trains on the GPU** | practically anything | networks of the operations that have kernels here, which now cover a U-Net and a network with attention in the shape of BS-RoFormer; `DeviceGraphTrainer` refuses others beforehand, and also what does not fit on the card |
 | **Trust** | years of use by a huge number of people | a test suite of about 1,200 tests, one developer machine, and very few users |
 | **Around it** | training on several GPUs, ready-made models, debugging tools | little of that, though a profile per kernel and half precision; several GPUs only play games side by side, while training uses one |
 

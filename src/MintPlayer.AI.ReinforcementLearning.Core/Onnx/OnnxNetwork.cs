@@ -59,7 +59,7 @@ public sealed class OnnxNetwork
                     break;
                 case ConvOp { Shape: var s }: // [inputs, outputs] here, outputs first there
                     Keep(tensor.Parents[1], [s.OutC, s.InC, s.KH, s.KW], turned: true);
-                    Keep(tensor.Parents[2], [s.OutC]);
+                    if (tensor.Parents.Count > 2) Keep(tensor.Parents[2], [s.OutC]);
                     break;
                 case BatchNormOp { Training: true }:
                     throw new ArgumentException("This recording is of a network in training. Record it as it is used.");
@@ -77,10 +77,16 @@ public sealed class OnnxNetwork
                     Keep(tensor.Parents[1], [wide.OutWidth, wide.Width], turned: true);
                     Keep(tensor.Parents[2], [wide.OutWidth]);
                     break;
+                case RmsNormOp or BandRmsNormOp:
+                    Keep(tensor.Parents[1], [tensor.Parents[1].Length]);
+                    break;
+                case BandLinearOp:
+                    foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [t.Length]);
+                    break;
                 case GroupNormOp norm:
                     foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [norm.Channels]);
                     break;
-                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp:
+                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or GeluOp or ConcatOp or SliceOp or ReshapeOp or PermuteOp or AttentionOp or GateHeadsOp:
                     break;
                 default:
                     throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
@@ -96,6 +102,12 @@ public sealed class OnnxNetwork
         }
     }
 
+    /// <summary>
+    /// The most bytes that the tables of an attention may take for one example; more are made in several steps, some rows in each. In a browser
+    /// a graphics chip refuses pieces that are larger than this.
+    /// </summary>
+    internal long LargestTable { get; init; } = 1 << 27;
+
     /// <param name="metadata">Texts that travel with the network, such as the number of steps.</param>
     public void Write(Stream stream, string name, IReadOnlyDictionary<string, string>? metadata = null)
     {
@@ -107,7 +119,18 @@ public sealed class OnnxNetwork
         foreach (var tensor in _order)
         {
             values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
-            int[] from = shapes[tensor.Parents[0]];
+            int[] from = Divided(shapes[tensor.Parents[0]], tensor.Op!);
+            // Here a picture is a row of numbers, and every operation says how it divides them. In a file the sizes belong to the numbers.
+            var read = values;
+            foreach (var (parent, dims) in tensor.Op is ConcatOp two ? [(tensor.Parents[0], from), (tensor.Parents[1], [two.ChannelsB, two.Height, two.Width])]
+                : tensor.Op is GateHeadsOp gated ? [(tensor.Parents[0], from), (tensor.Parents[1], [gated.Heads, gated.Height, gated.Width])]
+                : tensor.Op is AddOp or MulOp or AttentionOp ? tensor.Parents.Select(p => (p, from)).ToArray() : new[] { (tensor.Parents[0], from) })
+            {
+                if (tensor.Op is ReshapeOp || shapes[parent].SequenceEqual(dims) || read[parent] != values[parent]) continue;
+                string other = $"{values[tensor]}_{"abc"[tensor.Parents.ToList().IndexOf(parent)]}";
+                Resized(other, values[parent], dims);
+                read = new(read) { [parent] = other };
+            }
             shapes[tensor] = tensor.Op switch
             {
                 ConvOp { Shape: { IsPointwise: true } s } => [s.OutC, from[1], from[2]],
@@ -115,18 +138,46 @@ public sealed class OnnxNetwork
                 ConvTransposeOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
                 ConcatOp c => [c.ChannelsA + c.ChannelsB, c.Height, c.Width],
                 WidthLinearOp wide => [wide.Channels, wide.Height, wide.OutWidth],
+                BandLinearOp bands => [bands.Channels, bands.Height, bands.OutWidth],
+                SliceOp slice => [slice.Count, slice.Height, slice.Width],
+                ReshapeOp reshape => [.. reshape.Shape],
+                PermuteOp permute => [.. permute.Order.Select(axis => permute.Shape[axis])],
                 _ => from,
             };
             switch (tensor.Op)
             {
+                case ReshapeOp:
+                    Resized(values[tensor], read[tensor.Parents[0]], shapes[tensor]);
+                    break;
+                case SliceOp slice:
+                    Cut(values[tensor], read[tensor.Parents[0]], slice.From, slice.Count, axis: 1);
+                    break;
+                case GeluOp:
+                    Gelu(values[tensor], read[tensor.Parents[0]]);
+                    break;
+                case RmsNormOp norm:
+                    Channels(tensor, norm, read);
+                    break;
+                case BandRmsNormOp norm:
+                    BandNorm(tensor, norm, read);
+                    break;
+                case GateHeadsOp gate:
+                    Gate(tensor, gate, read);
+                    break;
+                case AttentionOp attention:
+                    Attention(tensor, attention, read);
+                    break;
+                case BandLinearOp bands:
+                    Bands(tensor, bands, read);
+                    break;
                 case WidthLinearOp:
-                    Wide(tensor);
+                    Wide(tensor, read);
                     break;
                 case GroupNormOp norm:
-                    Groups(tensor, norm, from);
+                    Groups(tensor, norm, from, read);
                     break;
                 default:
-                    graph.Message(1, Node(tensor, values));
+                    graph.Message(1, Node(tensor, read));
                     break;
             }
         }
@@ -141,7 +192,7 @@ public sealed class OnnxNetwork
         model.CopyTo(stream);
 
         // These two are several nodes, as PyTorch writes them, so that the weights have its names and sizes.
-        void Wide(Tensor tensor)
+        void Wide(Tensor tensor, Dictionary<Tensor, string> values)
         {
             string y = values[tensor];
             Add("Transpose", $"{y}_weight", [values[tensor.Parents[1]]]);
@@ -149,7 +200,169 @@ public sealed class OnnxNetwork
             Add("Add", y, [$"{y}_product", values[tensor.Parents[2]]]);
         }
 
-        void Groups(Tensor tensor, GroupNormOp norm, int[] shape)
+        // The size 0 means: as many examples as there were.
+        void Resized(string output, string input, int[] dims)
+        {
+            constants.Add(Sizes($"{output}_sizes", [0, .. dims]));
+            Add("Reshape", output, [input, $"{output}_sizes"]);
+        }
+
+        void Cut(string output, string input, int from, int count, int axis)
+        {
+            constants.Add(Sizes($"{output}_from", from));
+            constants.Add(Sizes($"{output}_to", from + count));
+            constants.Add(Sizes($"{output}_axis", axis));
+            Add("Slice", output, [input, $"{output}_from", $"{output}_to", $"{output}_axis"]);
+        }
+
+        string Number(string name, float value)
+        {
+            constants.Add(Initializer(name, [], [value]));
+            return name;
+        }
+
+        void Gelu(string y, string x)
+        {
+            Add("Mul", $"{y}_scaled", [x, Number($"{y}_root", 0.70710678f)]);
+            Add("Erf", $"{y}_erf", [$"{y}_scaled"]);
+            Add("Add", $"{y}_twice", [$"{y}_erf", Number($"{y}_one", 1f)]);
+            Add("Mul", $"{y}_open", [x, $"{y}_twice"]);
+            Add("Mul", y, [$"{y}_open", Number($"{y}_half", 0.5f)]);
+        }
+
+        // x / max(‖x‖, eps) · √size along an axis. In a file with 16 bits these steps have to stay in 32: the squares are too large for it, and eps too small.
+        void Sized(string y, string x, int axis, int size, float eps)
+        {
+            Add("ReduceL2", $"{y}_size", [x], new ProtoMessage().Text(1, "axes").Int(20, 7).Int(8, axis));
+            Add("Max", $"{y}_least", [$"{y}_size", Number($"{y}_eps", eps)]);
+            Add("Div", $"{y}_unit", [x, $"{y}_least"]);
+            Add("Mul", y, [$"{y}_unit", Number($"{y}_root", MathF.Sqrt(size))]);
+        }
+
+        void Channels(Tensor tensor, RmsNormOp norm, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            Sized($"{y}_normalized", values[tensor.Parents[0]], axis: 1, norm.Channels, norm.Epsilon);
+            constants.Add(Sizes($"{y}_axes", 1, 2));
+            Add("Unsqueeze", $"{y}_scale", [values[tensor.Parents[1]], $"{y}_axes"]);
+            Add("Mul", y, [$"{y}_normalized", $"{y}_scale"]);
+        }
+
+        void BandNorm(Tensor tensor, BandRmsNormOp norm, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            var parts = new List<string>();
+            int at = 0;
+            foreach (int size in norm.Sizes)
+            {
+                string part = $"{y}_band{parts.Count}";
+                Cut($"{part}_in", values[tensor.Parents[0]], at, size, axis: 3);
+                Sized(part, $"{part}_in", axis: 3, size, norm.Epsilon);
+                parts.Add(part);
+                at += size;
+            }
+            Joined($"{y}_normalized", parts, axis: 3);
+            Add("Mul", y, [$"{y}_normalized", values[tensor.Parents[1]]]);
+        }
+
+        void Gate(Tensor tensor, GateHeadsOp op, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            Resized($"{y}_heads", values[tensor.Parents[0]], [op.Heads, op.Channels / op.Heads, op.Height, op.Width]);
+            Resized($"{y}_gate", values[tensor.Parents[1]], [op.Heads, 1, op.Height, op.Width]);
+            Add("Mul", $"{y}_gated", [$"{y}_heads", $"{y}_gate"]);
+            Resized(y, $"{y}_gated", [op.Channels, op.Height, op.Width]);
+        }
+
+        void Attention(Tensor tensor, AttentionOp op, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            var (size, width, turns) = (op.Size, op.Width, op.Turns());
+            if (turns.Length > 0)
+            {
+                // x · cos + neighbour · ±sin, for every number of a head, every place, and any row
+                constants.Add(Initializer($"{y}_cos", [size, 1, width], [.. Enumerable.Range(0, size * width).Select(i => turns[(i / width / 2 * width + i % width) * 2])]));
+                constants.Add(Initializer($"{y}_sin", [size, 1, width], [.. Enumerable.Range(0, size * width).Select(i => turns[(i / width / 2 * width + i % width) * 2 + 1] * (i / width % 2 == 0 ? -1 : 1))]));
+                constants.Add(Sizes($"{y}_neighbours", [.. Enumerable.Range(0, size).Select(i => i ^ 1)]));
+            }
+            Number($"{y}_scale", op.Scale);
+            int rows = (int)Math.Clamp(LargestTable / (4L * op.Heads * width * width), 1, op.Height);
+            var parts = new List<string>();
+            for (int from = 0; from < op.Height; from += rows)
+            {
+                int count = Math.Min(rows, op.Height - from);
+                string part = count == op.Height ? y : $"{y}_rows{from}";
+                // [examples, heads, rows, places, numbers], and the keys with the last two the other way round
+                string q = Head("q", 0, turned: true, 0, 1, 3, 4, 2), k = Head("k", 1, turned: true, 0, 1, 3, 2, 4), v = Head("v", 2, turned: false, 0, 1, 3, 4, 2);
+                Add("MatMul", $"{part}_products", [q, k]);
+                Add("Mul", $"{part}_scores", [$"{part}_products", $"{y}_scale"]);
+                Add("Softmax", $"{part}_table", [$"{part}_scores"], new ProtoMessage().Text(1, "axis").Int(20, 2).Int(3, -1));
+                Add("MatMul", $"{part}_taken", [$"{part}_table", v]);
+                Order($"{part}_back", $"{part}_taken", 0, 1, 4, 2, 3);
+                Resized(part, $"{part}_back", [op.Channels, count, width]);
+                parts.Add(part);
+
+                string Head(string name, int parent, bool turned, params int[] order)
+                {
+                    string x = values[tensor.Parents[parent]], id = $"{part}_{name}";
+                    if (count < op.Height) Cut($"{id}_some", x, from, count, axis: 2);
+                    Resized($"{id}_heads", count < op.Height ? $"{id}_some" : x, [op.Heads, size, count, width]);
+                    string heads = $"{id}_heads";
+                    if (turned && turns.Length > 0)
+                    {
+                        Add("Gather", $"{id}_other", [heads, $"{y}_neighbours"], new ProtoMessage().Text(1, "axis").Int(20, 2).Int(3, 2));
+                        Add("Mul", $"{id}_straight", [heads, $"{y}_cos"]);
+                        Add("Mul", $"{id}_across", [$"{id}_other", $"{y}_sin"]);
+                        Add("Add", heads = $"{id}_turned", [$"{id}_straight", $"{id}_across"]);
+                    }
+                    Order(id, heads, order);
+                    return id;
+                }
+            }
+            if (parts.Count > 1) Joined(y, parts, axis: 2);
+
+            void Order(string output, string input, params int[] order)
+            {
+                var axes = new ProtoMessage().Text(1, "perm").Int(20, 7);
+                foreach (int axis in order) axes.Int(8, axis);
+                Add("Transpose", output, [input], axes);
+            }
+        }
+
+        void Bands(Tensor tensor, BandLinearOp op, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            var parts = new List<string>();
+            foreach (var b in op.Bands())
+            {
+                string part = $"{y}_band{parts.Count}";
+                Cut($"{part}_in", values[tensor.Parents[0]], b.InAt, b.In, axis: 3);
+                Cut($"{part}_flat", values[tensor.Parents[1]], b.WeightAt, b.In * b.Out, axis: 0);
+                constants.Add(Sizes($"{part}_sizes", b.In, b.Out));
+                Add("Reshape", $"{part}_weight", [$"{part}_flat", $"{part}_sizes"]);
+                Add("MatMul", part, [$"{part}_in", $"{part}_weight"]);
+                parts.Add(part);
+            }
+            Joined($"{y}_product", parts, axis: 3);
+            Add("Add", y, [$"{y}_product", values[tensor.Parents[2]]]);
+        }
+
+        // A graphics chip takes only so many inputs in one step (WebGPU refused 62), so many parts are joined in several.
+        void Joined(string output, List<string> parts, int axis)
+        {
+            const int most = 6;
+            for (int round = 0; parts.Count > most; round++)
+                parts = [.. parts.Chunk(most).Select((some, i) => some.Length == 1 ? some[0] : Join($"{output}_{round}_{i}", some))];
+            Join(output, parts);
+
+            string Join(string name, IEnumerable<string> some)
+            {
+                Add("Concat", name, [.. some], new ProtoMessage().Text(1, "axis").Int(20, 2).Int(3, axis));
+                return name;
+            }
+        }
+
+        void Groups(Tensor tensor, GroupNormOp norm, int[] shape, Dictionary<Tensor, string> values)
         {
             // GroupNormalization came after this opset: normalize every group as if it were a channel. A size of 0 means: as it was.
             string y = values[tensor];
@@ -168,6 +381,33 @@ public sealed class OnnxNetwork
         }
 
         void Add(string kind, string output, string[] inputs, params ProtoMessage[] attributes) => graph.Message(1, NodeOf(kind, output, inputs, attributes));
+    }
+
+    /// <summary>How an operation divides one example of its first input, when that has the sizes <paramref name="dims"/> in the file.</summary>
+    private static int[] Divided(int[] dims, TensorOp op)
+    {
+        return op switch
+        {
+            ConvOp { Shape: { IsPointwise: true } s } => Channels(s.InC),
+            ConvOp { Shape: var s } => [s.InC, s.InH, s.InW],
+            ConvTransposeOp { Shape: var s } => [s.InC, s.InH, s.InW],
+            ConcatOp c => [c.ChannelsA, c.Height, c.Width],
+            WidthLinearOp wide => [wide.Channels, wide.Height, wide.Width],
+            BandLinearOp bands => [bands.Channels, bands.Height, bands.Width],
+            SliceOp slice => [slice.Channels, slice.Height, slice.Width],
+            ChannelOffsetOp offset => [offset.Channels, offset.Height, offset.Width],
+            BatchNormOp norm => Channels(norm.Channels),
+            RmsNormOp norm => Channels(norm.Channels),
+            BandRmsNormOp norm => [norm.Channels, norm.Height, norm.Width],
+            GroupNormOp norm => Channels(norm.Channels),
+            PermuteOp permute => [.. permute.Shape],
+            AttentionOp a => [a.Channels, a.Height, a.Width],
+            GateHeadsOp g => [g.Channels, g.Height, g.Width],
+            _ => dims,
+        };
+
+        // These know their channels, but not how high and wide the image is.
+        int[] Channels(int channels) => dims.Length == 3 && dims[0] == channels ? dims : [channels, 1, dims.Aggregate(1, (a, b) => a * b) / channels];
     }
 
     private static ProtoMessage NodeOf(string kind, string output, IEnumerable<string> inputs, IEnumerable<ProtoMessage> attributes)
@@ -213,6 +453,10 @@ public sealed class OnnxNetwork
             case ConcatOp:
                 kind = "Concat";
                 attributes.Add(Attribute("axis", 2).Int(3, 1));
+                break;
+            case PermuteOp permute:
+                kind = "Transpose";
+                Integers("perm", [0, .. permute.Order.Select(axis => axis + 1)]);
                 break;
             case ReluOp:
                 kind = "Relu";

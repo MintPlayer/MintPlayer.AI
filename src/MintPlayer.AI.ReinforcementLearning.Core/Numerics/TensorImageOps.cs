@@ -13,13 +13,17 @@ public sealed partial class Tensor
     /// <c>Conv2D</c> with a 1x1 filter up to rounding, without first copying the image. <c>Conv2D</c> does not switch to it by itself: the
     /// order of the sums differs, and that would change the chess net.
     /// </summary>
-    public Tensor Conv1x1(Tensor weight, Tensor bias, int inC, int outC)
+    /// <param name="bias">Null for none. The layers around an attention usually have none.</param>
+    public Tensor Conv1x1(Tensor weight, Tensor? bias, int inC, int outC)
     {
         CheckRank2(this);
         if (inC < 1 || Cols % inC != 0) throw new ArgumentException($"Conv1x1 input cols {Cols} are not a multiple of {inC} channels.");
         if (weight.Rows != inC || weight.Cols != outC) throw new ArgumentException($"Conv1x1 weight must be [{inC},{outC}], got [{weight.Rows},{weight.Cols}].");
-        if (bias.Length != outC) throw new ArgumentException($"Conv1x1 bias length {bias.Length} != outC {outC}.");
+        if (bias is not null && bias.Length != outC) throw new ArgumentException($"Conv1x1 bias length {bias.Length} != outC {outC}.");
+        Tensor[] parents = bias is null ? [this, weight] : [this, weight, bias];
         int n = Rows, pixels = Cols / inC;
+        var op = new ConvOp(new Conv2DShape(inC, 1, pixels, outC, 1, 1), Depthwise: false);
+        if (WithoutNumbers([n, outC * pixels], parents, op) is { } recorded) return recorded;
         float[] x = Data, w = weight.Data;
 
         var data = new float[checked(n * outC * pixels)];
@@ -27,13 +31,12 @@ public sealed partial class Tensor
         {
             int img = i / outC, oc = i % outC;
             var row = data.AsSpan(i * pixels, pixels);
-            row.Fill(bias.Data[oc]);
+            if (bias is not null) row.Fill(bias.Data[oc]);
             for (int ic = 0; ic < inC; ic++)
                 TensorPrimitives.MultiplyAdd(x.AsSpan((img * inC + ic) * pixels, pixels), w[ic * outC + oc], row, row);
         });
 
-        var op = new ConvOp(new Conv2DShape(inC, 1, pixels, outC, 1, 1), Depthwise: false);
-        return MakeResult(data, [n, outC * pixels], [this, weight, bias], result => () =>
+        return MakeResult(data, [n, outC * pixels], parents, result => () =>
         {
             var d = result.Grad!;
             if (weight.NeedsGrad)
@@ -48,7 +51,7 @@ public sealed partial class Tensor
                     weight.Grad![i] += (float)sum;
                 });
             }
-            AccumulateChannelSums(bias, d, n, outC, pixels);
+            if (bias is not null) AccumulateChannelSums(bias, d, n, outC, pixels);
             if (NeedsGrad)
             {
                 EnsureGrad();
@@ -77,6 +80,7 @@ public sealed partial class Tensor
         if (Cols != channels * inPixels) throw new ArgumentException($"DepthwiseConv2D input cols {Cols} != C·inH·inW = {channels * inPixels}.");
         if (weight.Rows != channels || weight.Cols != taps) throw new ArgumentException($"DepthwiseConv2D weight must be [{channels},{taps}], got [{weight.Rows},{weight.Cols}].");
         if (bias.Length != channels) throw new ArgumentException($"DepthwiseConv2D bias length {bias.Length} != {channels} channels.");
+        if (WithoutNumbers([n, channels * outPixels], [this, weight, bias], new ConvOp(shape, Depthwise: true)) is { } recorded) return recorded;
         float[] x = Data, w = weight.Data;
 
         // For one tap and one row of the output: which columns have their input inside the image.
@@ -183,6 +187,7 @@ public sealed partial class Tensor
         int pixels = Cols / channels;
         long count = (long)n * pixels;
         if (training && count < 2) throw new ArgumentException("BatchNorm2D needs more than one value per channel to train.");
+        if (WithoutNumbers(Shape, [this, gamma, beta], new BatchNormOp(channels, pixels, eps, momentum, training, runningMean, runningVariance)) is { } recorded) return recorded;
         var x = Data;
 
         var data = new float[Length];
@@ -242,6 +247,7 @@ public sealed partial class Tensor
             throw new ArgumentException($"AddChannelOffset: {Cols} columns and an offset of {offset.Length} do not fit {channels} x {height} x {width}.");
         int rows = Rows * channels * height;
 
+        if (WithoutNumbers(Shape, [this, offset], new ChannelOffsetOp(channels, height, width)) is { } recorded) return recorded;
         var data = new float[Length];
         for (int r = 0; r < rows; r++)
             TensorPrimitives.Add(Data.AsSpan(r * width, width), offset.Data.AsSpan(r / height % channels * width, width), data.AsSpan(r * width, width));
@@ -269,6 +275,7 @@ public sealed partial class Tensor
         CheckSameShape(this, targets);
         CheckSameShape(this, weights);
         if (targets.NeedsGrad || weights.NeedsGrad) throw new ArgumentException("BceWithLogits gives no gradient to its targets and weights.");
+        if (WithoutNumbers([1], [this, targets, weights], new BceWithLogitsOp()) is { } recorded) return recorded;
         float[] x = Data, y = targets.Data, w = weights.Data;
         double sum = 0;
         for (int i = 0; i < x.Length; i++)

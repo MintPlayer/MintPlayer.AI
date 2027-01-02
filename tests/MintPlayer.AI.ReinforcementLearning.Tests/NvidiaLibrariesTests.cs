@@ -61,6 +61,39 @@ public class NvidiaLibrariesTests
         Compare(output.SquaredLoss(inputs[1], inputs[2]), inputs, [.. a.Parameters(), .. b.Parameters(), .. c.Parameters()], full, half, tolerance, output, [inputs[0]]);
     }
 
+    /// <summary>Networks with bands against PyTorch, within the limits that were written down before (docs/prd/BANDS_ATTENTION_GROWTH_PRD.md §7).</summary>
+    [LibrariesTheory]
+    [InlineData("mixer", true, false, 1e-5, 1e-4)]
+    [InlineData("mixer", false, false, 1e-3, 1e-2)]
+    [InlineData("mixer", false, true, 1e-2, 3e-2)]
+    [InlineData("attention4", true, false, 1e-5, 1e-4)]
+    [InlineData("attention4", false, false, 1e-3, 1e-2)]
+    [InlineData("attention4", true, true, 1e-2, 3e-2)]
+    [InlineData("attention4", false, true, 1e-2, 3e-2)]
+    [InlineData("attention6", true, false, 1e-5, 1e-4)]
+    [InlineData("attention6", false, false, 1e-3, 1e-2)]
+    [InlineData("attention6", false, true, 1e-2, 3e-2)]
+    public void Networks_with_bands_match_PyTorch(string name, bool full, bool half, double tolerance, double gradientTolerance)
+    {
+        var (net, g, batch, n) = BandNetTests.FromPyTorch(name);
+        var (loss, output, inputs) = net.Record();
+        using var backend = new IlgpuBackend();
+        var all = new DeviceTrainingOptions(Libraries: new(Folder!, full), HalfPrecision: half);
+        var results = new List<float[][]>();
+        foreach (var options in new[] { all, all with { KeepEverything = true }, all with { LargestTable = 72 }, all with { LargestTable = 1 } })
+        {
+            using var trainer = new DeviceGraphTrainer(backend, loss, inputs, net.Parameters(), [], n, options);
+            // With 16 bits the libraries add up the gradient of a weight in 16 bits too, and at first the loss is made so large that it may not fit. Then
+            // a step is skipped and the loss made smaller. A learning rate of 0 finds that scale and changes no weight.
+            for (int s = 0; half && trainer.StepCount == 0 && s < 20; s++) trainer.Step(batch, 0f);
+            results.Add(trainer.DebugGradients(batch).Gradients);
+            BandNetTests.GradientsMatch(net, g, results[^1], gradientTolerance);
+            using var forward = trainer.CreateForward(output, inputs[0], n, average: false);
+            ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "output"), forward.Run(batch[0]), tolerance, "output");
+        }
+        Assert.Equal(results[0], results[1]); // made again is the same to the last bit
+    }
+
     private static void Compare(Tensor loss, Tensor[] inputs, IEnumerable<Tensor> parameters, bool full, bool half, double tolerance, Tensor output, Tensor[] use)
     {
         const int n = 3;

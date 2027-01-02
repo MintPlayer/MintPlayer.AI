@@ -48,6 +48,35 @@ public class ImageOpsGradCheckTests
     [Fact]
     public void Conv1x1() => Check(t => t[0].Conv1x1(t[1], t[2], 3, 4), Noise(2, 3 * 5), Noise(3, 4), Noise(4));
 
+    [Fact]
+    public void Conv1x1_without_a_bias() => Check(t => t[0].Conv1x1(t[1], null, 3, 4), Noise(2, 3 * 5), Noise(3, 4));
+
+    [Fact]
+    public void Permute() => Check(t => t[0].Permute([2, 3, 4], [2, 0, 1]), Noise(2, 24));
+
+    [Fact]
+    public void SliceChannels() => Check(t => t[0].SliceChannels(1, 2, 4, 2, 3), Noise(2, 24));
+
+    [Fact]
+    public void BandLinear() => Check(t => t[0].BandLinear(t[1], t[2], [1, 3], [2, 2], 2, 2), Noise(2, 16), Noise(8), Noise(4));
+
+    [Fact]
+    public void Gelu() => Check(t => t[0].Gelu(), Noise(2, 24));
+
+    [Fact]
+    public void RmsNorm() => Check(t => t[0].RmsNorm(t[1], 8, 1, 3), Noise(2, 24), Noise(8));
+
+    [Fact]
+    public void BandRmsNorm() => Check(t => t[0].BandRmsNorm(t[1], [7, 9], 1, 2), Noise(2, 32), Noise(16));
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(10f)]
+    public void Attention(float? rotaryBase) => Check(t => t[0].Attention(t[1], t[2], 2, 8, 2, 3, rotaryBase), Noise(2, 48), Noise(2, 48), Noise(2, 48));
+
+    [Fact]
+    public void GateHeads() => Check(t => t[0].GateHeads(t[1], 2, 6, 2, 2), Noise(2, 24), Noise(2, 8));
+
     [Theory]
     [InlineData(1, 1)]
     [InlineData(2, 3)]

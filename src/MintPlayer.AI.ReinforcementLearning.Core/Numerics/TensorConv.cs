@@ -41,6 +41,7 @@ public sealed partial class Tensor
         int outH = shape.OutH, outW = shape.OutW;
         int m = n * outH * outW;
 
+        if (WithoutNumbers([n, outC * outH * outW], [this, weight, bias], new ConvOp(shape, Depthwise: false)) is { } recorded) return recorded;
         // im2col → [M, kk], then GEMM against weight [kk, outC] → [M, outC].
         var cols = new float[checked(m * kk)]; // large images reach the end of an int here
         Im2Col(Data, cols, n, shape);

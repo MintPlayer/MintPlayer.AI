@@ -22,8 +22,10 @@ internal interface IDeviceGraph : IDisposable
     Slot? Losses { get; }
     IReadOnlyList<float> Factors { get; }
     long PeakBytes { get; }
+    long TableBytes { get; }
     float Scale { get; set; }
     void AllocateMemory();
+    void Spoil();
     V View(Slot slot);
     void Run();
     void Total(V values, V rows, V blocks, V total, RowSum what, float scale);
@@ -38,7 +40,7 @@ internal interface IDeviceGraph : IDisposable
 /// How the results of layers and their gradients are kept. Weights and their gradients, statistics, sums, losses, and the
 /// inputs and output for the caller always have 32 bits.
 /// </typeparam>
-internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber<T>
+internal sealed partial class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber<T>
 {
     private const int Alignment = 64;
 
@@ -66,10 +68,11 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
 
     /// <param name="root">The loss (with <paramref name="backward"/>) or the output.</param>
     /// <param name="stored">Parameters and then buffers, as they lie in <paramref name="weights"/>; the gradients have the parameters at the same places.</param>
-    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse, NvidiaLibraries? libraries = null)
+    public DeviceGraph(IlgpuBackend backend, Tensor root, IReadOnlyList<Tensor> inputs, IReadOnlyList<Tensor> stored, Func<V> weights, V gradients, int batch, bool backward, bool reuse, DeviceTrainingOptions options)
     {
-        _nvidia = libraries is null ? null : backend.Nvidia(libraries);
+        _nvidia = options.Libraries is null ? null : backend.Nvidia(options.Libraries);
         (_backend, _weights, _gradients, _batch, _backward, _reuse) = (backend, weights, gradients, batch, backward, reuse);
+        (_largestTable, _keepEverything) = (options.LargestTable, options.KeepEverything);
         long at = 0;
         foreach (var tensor in stored)
         {
@@ -91,16 +94,20 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             _losses.AddRange(root.Op is LossSumOp sum ? root.Parents.Zip(sum.Factors) : [(root, 1f)]);
         Factors = _losses.Select(l => l.Factor).ToArray();
         foreach (var node in order) Count(node);
+        // Whoever reads the output does so after the last step. Its place may be that of a result with other readers.
+        if (root.Op is ReshapeOp) _readers[Source(root)]++;
         if (!backward && inputs.Select((input, i) => (input, i)).FirstOrDefault(p => !order.Any(n => n.Parents.Contains(p.input))) is { input: { } unused, i: var at0 })
             throw new ArgumentException($"The output does not use input {at0} ({string.Join('x', unused.Shape)}).");
         if (_losses.Any(l => l.Loss.Op is not LossOp)) throw new NotSupportedException("To train a network, its recording has to end with a loss.");
+        foreach (var node in order)
+            if (node.Op is AttentionOp attention) AllocateTurns(attention);
         if (_half)
             foreach (var input in inputs.Where(input => order.Any(n => n.Op is not LossOp && n.Parents.Contains(input))))
             {
                 // A copy for the layers, which is given out again like any other result.
-                var (from, copy) = (_uploaded[input], _values[input] = Allocate(input));
+                _values[input] = Allocate(input);
                 _readers[input] -= int.MaxValue / 2;
-                _steps.Add(() => _backend.Convert(Plain(View(from)), Of(copy)));
+                Narrow(_uploaded[input], _values[input]);
             }
         foreach (var node in order) Forward(node);
         if (backward)
@@ -108,11 +115,33 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         else if (!_half) Output = _values[root];
         else
         {
-            var (result, output) = (_values[root], Output = Allocate(_values[root].Length));
-            _steps.Add(() => _backend.Convert(Of(result), Plain(View(output))));
+            Output = Allocate(_values[root].Length);
+            Widen(_values[root], Output);
         }
         PeakBytes = _peak * sizeof(float);
+        Forget();
     }
+
+    // These are methods, and not written where they are used, because a lambda keeps every variable that any lambda of its method uses.
+    private void Narrow(Slot from, Slot to) => _steps.Add(() => _backend.Convert(Plain(View(from)), Of(to)));
+    private void Widen(Slot from, Slot to) => _steps.Add(() => _backend.Convert(Of(from), Plain(View(to))));
+
+    /// <summary>
+    /// Lets go of the recording. The steps know places in memory and settings, and nothing else may keep a recorded result alive: with
+    /// its numbers and its closures that was 11 GB for a U-Net (#86).
+    /// </summary>
+    private void Forget()
+    {
+        foreach (var places in new[] { _values, _grads, _normalized, _uploaded }) places.Clear();
+        _stored.Clear();
+        _statistics.Clear();
+        _readers.Clear();
+        _trained.Clear();
+        _losses.Clear();
+        _again.Clear();
+    }
+
+    private int IndexOf(Tensor loss) => _losses.FindIndex(l => l.Loss == loss);
 
     public IReadOnlyList<Slot> Inputs { get; }
     public Slot? Output { get; }
@@ -126,7 +155,24 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>What the gradients are multiplied with, those of the weights included, because 16 bits have no room for very small numbers.</summary>
     public float Scale { get; set; } = 1f;
 
-    public void AllocateMemory() => _memory ??= _backend.Accelerator.Allocate1D<float>(_peak);
+    public void AllocateMemory()
+    {
+        if (_memory is not null) return;
+        _memory = _backend.Accelerator.Allocate1D<float>(_peak);
+        UploadConstants();
+    }
+
+    private void UploadConstants()
+    {
+        foreach (var (at, numbers) in _constants) View(at).CopyFromCPU(numbers);
+    }
+
+    /// <summary>For tests: every number that is read before something is written there becomes visible in the outcome.</summary>
+    public void Spoil()
+    {
+        _memory!.View.MemSet(_backend.Accelerator.DefaultStream, 0xFF); // all ones: not a number, in 32 and in 16 bits
+        UploadConstants();
+    }
 
     public V View(Slot slot) => _memory!.View.SubView(slot.Offset, slot.Length);
 
@@ -196,8 +242,15 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>One reader fewer; after the last one the place is free.</summary>
     private void Done(Tensor tensor)
     {
-        if (_stored.ContainsKey(tensor) || --_readers[tensor] > 0) return;
-        Release(_values[tensor]);
+        if (_stored.ContainsKey(tensor) || --_readers[Source(tensor)] > 0) return;
+        Release(_values[Source(tensor)]);
+    }
+
+    /// <summary>The result whose place this one has: a <see cref="ReshapeOp"/> has none of its own, and the two are read as one.</summary>
+    private static Tensor Source(Tensor tensor)
+    {
+        while (tensor.Op is ReshapeOp) tensor = tensor.Parents[0];
+        return tensor;
     }
 
     // ── reading the graph ──
@@ -226,10 +279,23 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>How often each result is read, in the forward and in the backward direction, and whether the graph can be done at all.</summary>
     private void Count(Tensor node)
     {
-        void Reads(Tensor tensor) => _readers[tensor] = _readers.GetValueOrDefault(tensor) + 1;
+        void Reads(Tensor tensor) => _readers[Source(tensor)] = _readers.GetValueOrDefault(Source(tensor)) + 1;
+        // On the way back. A result that is made again there is not kept for it.
+        void ReadsLater(Tensor tensor)
+        {
+            if (IsMadeAgain(Source(tensor))) _again[Source(tensor)] = _again.GetValueOrDefault(Source(tensor)) + 1;
+            else Reads(tensor);
+        }
         var (op, parents) = (node.Op, node.Parents);
         switch (op)
         {
+            case ReshapeOp: // reads nothing; its own readers count for what it is made from
+                if (parents[0].Parents.Count == 0) throw new NotSupportedException($"A tensor of {string.Join('x', parents[0].Shape)} gets other sizes, but only the results of a network can. Give an input the right sizes, and a parameter to the operation that uses it.");
+                _readers.TryAdd(Source(node), 0);
+                break;
+            case PermuteOp or SliceOp:
+                Data(parents[0]);
+                break;
             case AddOp:
                 Data(parents[0]);
                 Data(parents[1]);
@@ -242,24 +308,39 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Data(parents[1]);
                 // The gradient of one side is made from the other. A side is kept only for that.
-                if (NeedsGradient(parents[0])) Reads(parents[1]);
-                if (NeedsGradient(parents[1])) Reads(parents[0]);
+                if (NeedsGradient(parents[0])) ReadsLater(parents[1]);
+                if (NeedsGradient(parents[1])) ReadsLater(parents[0]);
                 break;
             case ReluOp or SigmoidOp or TanhOp:
                 Data(parents[0]);
-                if (_backward) Reads(node);
+                if (_backward) ReadsLater(node);
+                break;
+            case GeluOp:
+                Data(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
+                break;
+            case AttentionOp or GateHeadsOp:
+                foreach (var parent in parents)
+                {
+                    Data(parent);
+                    if (_backward) ReadsLater(parent);
+                }
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                Data(parents[0]);
+                Trained(parents[1]);
                 break;
             case ConvTransposeOp:
                 Data(parents[0]);
                 Trained(parents[1]);
                 Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
                 break;
             case ConvOp conv:
                 Data(parents[0]);
                 Trained(parents[1]);
-                Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (parents.Count > 2) Trained(parents[2]);
+                if (_backward) ReadsLater(parents[0]);
                 var s = conv.Shape;
                 if (s.StrideH > 1 && s.DilationH > 1 || s.StrideW > 1 && s.DilationW > 1)
                     throw new NotSupportedException($"A convolution with a stride and a dilation in the same direction has no kernel: {s}.");
@@ -275,11 +356,11 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 Trained(parents[1]);
                 break;
-            case WidthLinearOp:
+            case WidthLinearOp or BandLinearOp:
                 Data(parents[0]);
                 Trained(parents[1]);
                 Trained(parents[2]);
-                if (_backward) Reads(parents[0]);
+                if (_backward) ReadsLater(parents[0]);
                 break;
             case GroupNormOp:
                 Data(parents[0]);
@@ -334,7 +415,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         {
             Slot each = Allocate(from.Length), gradient = Numbers(from.Length), rows = Allocate((from.Length + 1023) / 1024), blocks = Allocate((rows.Length + 63) / 64);
             Losses ??= Allocate(_losses.Count);
-            int index = _losses.FindIndex(l => l.Loss == node);
+            int index = IndexOf(node);
             float factor = _losses[index].Factor;
             var (y, w, loss) = (_uploaded[node.Parents[1]], _uploaded[node.Parents[2]], new Slot(Losses.Offset + index, 1));
             _steps.Add(() =>
@@ -349,9 +430,25 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             return;
         }
 
+        if (node.Op is ReshapeOp)
+        {
+            _values[node] = from;
+            return;
+        }
+
         var to = _values[node] = Allocate(node);
         switch (node.Op)
         {
+            case PermuteOp permute:
+                var axes = new AxisOrder(permute.Shape, permute.Order);
+                _steps.Add(() => _backend.Permute(Of(from), Of(to), axes));
+                break;
+            case SliceOp slice:
+            {
+                int all = from.Length / _batch, some = to.Length / _batch, at = slice.From * slice.Height * slice.Width;
+                _steps.Add(() => _backend.CopyBlocks(Of(from), all, at, Of(to), some, 0, some, _batch));
+                break;
+            }
             case AddOp:
                 var other = _values[node.Parents[1]];
                 _steps.Add(() => _backend.AddTo(Of(from), Of(other), Of(to)));
@@ -383,6 +480,21 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             case TanhOp:
                 _steps.Add(() => _backend.TanhTo(Of(from), Of(to)));
                 break;
+            case GeluOp:
+                Gelu(from, to);
+                break;
+            case GateHeadsOp gate:
+                Gate(from, _values[node.Parents[1]], to, gate);
+                Done(node.Parents[1]);
+                break;
+            case AttentionOp attention:
+                Attend(attention, from, _values[node.Parents[1]], _values[node.Parents[2]], to);
+                Done(node.Parents[1]);
+                Done(node.Parents[2]);
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                RmsForward(node, from, to);
+                break;
             case ConvTransposeOp up:
             {
                 var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(up.Shape.Mirror));
@@ -396,16 +508,18 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             }
             case ConvOp conv:
             {
-                var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[2]), new ConvGeometry(conv.Shape));
+                // Without a bias, any view stands in its place, and nothing reads it.
+                bool hasBias = node.Parents.Count > 2;
+                var (weight, bias, g) = (Weight(node.Parents[1]), Weight(node.Parents[hasBias ? 2 : 1]), new ConvGeometry(conv.Shape));
                 if (conv.Depthwise) _steps.Add(() => _backend.DepthwiseForward(Of(from), weight(), bias(), Of(to), g));
                 else if (_nvidia is not null)
                 {
                     WithLibrary(Side.Output, conv.Shape, from, to, weight);
-                    _steps.Add(() => _backend.AddOffset(Of(to), bias(), Of(to), g.OutPixels, 1));
+                    if (hasBias) _steps.Add(() => _backend.AddOffset(Of(to), bias(), Of(to), g.OutPixels, 1));
                 }
                 else if (conv.Shape.IsPointwise)
                 {
-                    var layout = new StridedLayout(g.OutC, g.InPixels, g.InC, 1, g.OutC, 0, g.InPixels, 1, g.InC * g.InPixels, g.OutC * g.InPixels, bias: true);
+                    var layout = new StridedLayout(g.OutC, g.InPixels, g.InC, 1, g.OutC, 0, g.InPixels, 1, g.InC * g.InPixels, g.OutC * g.InPixels, bias: hasBias);
                     _steps.Add(() => _backend.Product(Plain(weight()), Of(from), bias(), Of(to), layout, _batch));
                 }
                 else _steps.Add(() => _backend.Product(Plain(weight()), Of(from), bias(), Of(to), new ConvForwardLayout(g), _batch));
@@ -444,6 +558,24 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                     Release(normalized);
                     Release(variance);
                 }
+                break;
+            }
+            case BandLinearOp bands:
+            {
+                var (weight, bias, height, each) = (Weight(node.Parents[1]), Weight(node.Parents[2]), bands.Channels * bands.Height, bands.Bands().ToArray());
+                int width = bands.Width, outWidth = bands.OutWidth;
+                var narrow = _nvidia is null ? null : Narrowed(weight, node.Parents[1].Length);
+                _steps.Add(() =>
+                {
+                    foreach (var b in each)
+                    {
+                        var (x1, y1) = (Of(from).Behind(b.InAt), Of(to).Behind(b.OutAt));
+                        if (_nvidia is null) _backend.Product(x1, Plain(weight().SubView(b.WeightAt, b.In * b.Out)), bias(), y1, new BandLayout(height, b.Out, b.In, width, b.Out, 1, outWidth), _batch);
+                        else _nvidia.Product((Weights(weight, narrow).Behind(b.WeightAt), false, b.Out, 0), (x1, false, width, 0), (y1, outWidth, 0), b.Out, _batch * height, b.In, 1);
+                    }
+                    _backend.AddOffset(Of(to), bias(), Of(to), height, outWidth);
+                });
+                if (narrow is not null) Release(narrow);
                 break;
             }
             case WidthLinearOp wide:
@@ -505,6 +637,37 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         var x = node.Parents[0];
         switch (node.Op)
         {
+            case ReshapeOp:
+                Give(x, d);
+                break;
+            case PermuteOp permute:
+            {
+                var back = Numbers(d.Length);
+                var axes = AxisOrder.Opposite(permute.Shape, permute.Order);
+                _steps.Add(() => _backend.Permute(Of(d), Of(back), axes));
+                Release(d);
+                Give(x, back);
+                break;
+            }
+            case SliceOp slice:
+            {
+                int some = d.Length / _batch, all = slice.Channels * slice.Height * slice.Width, first = slice.From * slice.Height * slice.Width;
+                if (x.Parents.Count > 0 && _grads.TryGetValue(x, out var present))
+                    _steps.Add(() => _backend.AddBlocks(Of(d), some, Of(present), all, first, _batch));
+                else if (x.Parents.Count > 0)
+                {
+                    // The channels that nobody takes have no gradient. Their place still holds what was there before.
+                    var whole = _grads[x] = Numbers((long)all * _batch);
+                    _steps.Add(() =>
+                    {
+                        _backend.Mark("clear");
+                        _memory!.View.SubView(whole.Offset, whole.Floats).MemSetToZero(_backend.Accelerator.DefaultStream);
+                        _backend.CopyBlocks(Of(d), some, 0, Of(whole), all, first, some, _batch);
+                    });
+                }
+                Release(d);
+                break;
+            }
             case AddOp:
                 if (NeedsGradient(x) && NeedsGradient(node.Parents[1]))
                 {
@@ -532,7 +695,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             {
                 var other = node.Parents[1];
                 bool first = NeedsGradient(x), second = NeedsGradient(other);
-                var (a, b) = (_values[x], _values[other]);
+                var (a, b) = (second ? Kept(x) : _values[x], first ? Kept(other) : _values[other]); // the other side of each that needs a gradient
                 if (first && second)
                 {
                     var copy = Numbers(d.Length); // before d itself changes
@@ -566,6 +729,21 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Done(node);
                 Give(x, d);
                 break;
+            case GeluOp:
+                var input = Kept(x);
+                _steps.Add(() => _backend.GeluBackward(Of(d), Of(input)));
+                Done(x);
+                Give(x, d);
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                RmsBackward(node, d);
+                break;
+            case GateHeadsOp gate:
+                GateBackward(node, gate, d);
+                break;
+            case AttentionOp attention:
+                AttentionBackward(node, attention, d);
+                break;
             case ConvTransposeOp up:
                 TransposedBackward(node, up, d);
                 break;
@@ -594,6 +772,9 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             case WidthLinearOp wide:
                 WideBackward(node, wide, d);
                 break;
+            case BandLinearOp bands:
+                BandBackward(node, bands, d);
+                break;
             case GroupNormOp norm:
                 GroupBackward(node, norm, d);
                 break;
@@ -608,9 +789,10 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void ConvBackward(Tensor node, ConvOp conv, Slot d)
     {
         var (x, g) = (node.Parents[0], new ConvGeometry(conv.Shape));
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        bool hasBias = node.Parents.Count > 2;
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[hasBias ? 2 : 1]));
 
-        BiasBackward(d, g.OutC, g.OutPixels, dBias);
+        if (hasBias) BiasBackward(d, g.OutC, g.OutPixels, dBias);
 
         if (conv.Depthwise)
         {
@@ -645,7 +827,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void TransposedBackward(Tensor node, ConvTransposeOp up, Slot d)
     {
         var (x, g) = (node.Parents[0], new ConvGeometry(up.Shape.Mirror));
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         BiasBackward(d, g.InC, g.InPixels, dBias);
         WeightBackward(up.Shape.Mirror, d, from, dWeight);
         Done(x);
@@ -662,17 +844,11 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     private void WideBackward(Tensor node, WidthLinearOp wide, Slot d)
     {
         var x = node.Parents[0];
-        var (from, weight, dWeight, dBias) = (_values[x], Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
         int height = wide.Channels * wide.Height, width = wide.Width, outWidth = wide.OutWidth, size = width * outWidth;
 
-        int rows = _batch * height, perPart = (int)Math.Ceiling(Math.Sqrt(rows));
-        var sums = Allocate((long)(rows + perPart - 1) / perPart * outWidth);
-        _steps.Add(() =>
-        {
-            _backend.SumColumns(Of(d), View(sums), outWidth, perPart);
-            _backend.SumParts(Plain(View(sums)), dBias);
-        });
-        Release(sums);
+        int rows = _batch * height;
+        ColumnBiasBackward(d, rows, outWidth, dBias);
 
         if (_nvidia is not null)
         {
@@ -709,6 +885,157 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 if (narrow is not null) Release(narrow);
             }
             else _steps.Add(() => _backend.Product(Of(d), Plain(weight()), dBias, Of(to), back, _batch));
+            Give(x, to);
+        }
+        Release(d);
+    }
+
+    /// <summary>What a normalization by size takes together, how many neighbours have the same gamma, and below what size there is nothing.</summary>
+    private static (Lines[] Bands, int Inner, float Epsilon) LinesOf(TensorOp? op)
+    {
+        if (op is RmsNormOp norm) return ([new Lines(norm.Channels, norm.Pixels, norm.Pixels, norm.Channels * norm.Pixels, 0)], norm.Pixels, norm.Epsilon);
+        var bands = (BandRmsNormOp)op!;
+        int at = 0;
+        return ([.. bands.Sizes.Select(size => new Lines(size, 1, 1, bands.Width, (at += size) - size))], 1, bands.Epsilon);
+    }
+
+    private void RmsForward(Tensor node, Slot from, Slot to)
+    {
+        var (bands, inner, epsilon) = LinesOf(node.Op);
+        var gamma = Weight(node.Parents[1]);
+        int count = bands[0].Count(from.Length);
+        Slot normalized = Allocate(node), squares = Allocate((long)count * bands.Length);
+        _steps.Add(() =>
+        {
+            for (int b = 0; b < bands.Length; b++)
+            {
+                var some = View(squares).SubView(b * count, count);
+                _backend.SumLines(Of(from), Of(from), some, bands[b]);
+                _backend.NormalizeLines(Of(from), some, Of(normalized), bands[b], epsilon);
+            }
+        });
+        TimesGamma(normalized, gamma, to, inner);
+        if (_backward) (_normalized[node], _statistics[node]) = (normalized, (squares, squares));
+        else
+        {
+            Release(normalized);
+            Release(squares);
+        }
+    }
+
+    private void RmsBackward(Tensor node, Slot d)
+    {
+        var x = node.Parents[0];
+        var (bands, inner, epsilon) = LinesOf(node.Op);
+        var (normalized, squares) = (_normalized[node], _statistics[node].Mean);
+        var (gamma, dGamma) = (Weight(node.Parents[1]), Gradient(node.Parents[1]));
+        int count = bands[0].Count(d.Length);
+        if (node.Op is RmsNormOp norm)
+        {
+            var (width, height) = RowsOf(norm.Pixels);
+            var rows = Allocate((long)_batch * norm.Channels * height);
+            _steps.Add(() =>
+            {
+                _backend.SumRows(Of(d), Of(normalized), View(rows), View(rows), width, height, RowSum.Products);
+                _backend.SumChannels(View(rows), dGamma, height, 1f);
+            });
+            Release(rows);
+        }
+        else
+        {
+            int columns = (int)dGamma.Length, all = d.Length / columns, perPart = (int)Math.Ceiling(Math.Sqrt(all));
+            var sums = Allocate((long)(all + perPart - 1) / perPart * columns);
+            _steps.Add(() =>
+            {
+                _backend.SumColumnProducts(Of(d), Of(normalized), View(sums), columns, perPart);
+                _backend.SumParts(Plain(View(sums)), dGamma);
+            });
+            Release(sums);
+        }
+        if (NeedsGradient(x))
+        {
+            var along = Allocate(count);
+            _steps.Add(() =>
+            {
+                _backend.ScaleChannels(Of(d), gamma(), inner);
+                for (int b = 0; b < bands.Length; b++)
+                {
+                    _backend.SumLines(Of(d), Of(normalized), View(along), bands[b]);
+                    _backend.LinesBackward(Of(d), Of(normalized), View(squares).SubView(b * count, count), View(along), bands[b], epsilon);
+                }
+            });
+            Release(along);
+        }
+        Release(normalized);
+        Release(squares);
+        Give(x, d);
+    }
+
+    /// <summary>The sum of a gradient per column.</summary>
+    private void ColumnBiasBackward(Slot d, int rows, int width, V dBias)
+    {
+        int perPart = (int)Math.Ceiling(Math.Sqrt(rows));
+        var sums = Allocate((long)(rows + perPart - 1) / perPart * width);
+        _steps.Add(() =>
+        {
+            _backend.SumColumns(Of(d), View(sums), width, perPart);
+            _backend.SumParts(Plain(View(sums)), dBias);
+        });
+        Release(sums);
+    }
+
+    private void BandBackward(Tensor node, BandLinearOp bands, Slot d)
+    {
+        var x = node.Parents[0];
+        var (from, weight, dWeight, dBias) = (Kept(x), Weight(node.Parents[1]), Gradient(node.Parents[1]), Gradient(node.Parents[2]));
+        int height = bands.Channels * bands.Height, width = bands.Width, outWidth = bands.OutWidth, rows = _batch * height, size = node.Parents[1].Length;
+        var each = bands.Bands().ToArray();
+        ColumnBiasBackward(d, rows, outWidth, dBias);
+
+        if (_nvidia is not null)
+        {
+            var sum = Numbers(size);
+            _steps.Add(() =>
+            {
+                foreach (var b in each)
+                    _nvidia.Product((Of(d).Behind(b.OutAt), false, outWidth, 0), (Of(from).Behind(b.InAt), true, width, 0), (Of(sum).Behind(b.WeightAt), b.Out, 0), b.Out, b.In, rows, 1);
+                _backend.Convert(Of(sum), Plain(dWeight));
+            });
+            Release(sum);
+        }
+        else
+        {
+            // The bands use the same place one after the other.
+            var cut = each.Select(b => Pieces(b.In, b.Out, height)).ToArray();
+            var parts = Allocate(each.Zip(cut, (b, c) => (long)_batch * c.Pieces * b.In * b.Out).Max());
+            _steps.Add(() =>
+            {
+                foreach (var (b, (pieces, chunk)) in each.Zip(cut))
+                {
+                    var some = Plain(View(parts).SubView(0, _batch * pieces * b.In * b.Out));
+                    _backend.Product(Of(from).Behind(b.InAt), Of(d).Behind(b.OutAt), dBias, some,
+                        new StridedLayout(b.In, b.Out, height, 1, width, height * width, outWidth, 1, height * outWidth, b.In * b.Out, bias: false, pieces, chunk), _batch * pieces);
+                    _backend.SumParts(some, dWeight.SubView(b.WeightAt, b.In * b.Out));
+                }
+            });
+            Release(parts);
+        }
+        Done(x);
+
+        if (NeedsGradient(x))
+        {
+            var to = Allocate(x);
+            var narrow = _nvidia is null ? null : Narrowed(weight, size);
+            _steps.Add(() =>
+            {
+                foreach (var b in each)
+                {
+                    var (d1, x1) = (Of(d).Behind(b.OutAt), Of(to).Behind(b.InAt));
+                    if (_nvidia is null) _backend.Product(d1, Plain(weight().SubView(b.WeightAt, b.In * b.Out)), dBias, x1, new BandLayout(height, b.In, b.Out, outWidth, 1, b.Out, width), _batch);
+                    else _nvidia.Product((Weights(weight, narrow).Behind(b.WeightAt), true, b.Out, 0), (d1, false, outWidth, 0), (x1, width, 0), b.In, rows, b.Out, 1);
+                }
+            });
+            if (narrow is not null) Release(narrow);
             Give(x, to);
         }
         Release(d);

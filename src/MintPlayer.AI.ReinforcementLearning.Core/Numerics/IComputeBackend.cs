@@ -4,7 +4,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 
 /// <summary>Elementwise unary nonlinearity, selected by code so one <see cref="IComputeBackend.Map"/> /
 /// <see cref="IComputeBackend.MapBackward"/> pair covers them all (keeps the seam's surface small).</summary>
-public enum UnaryOp { Relu, Tanh, Exp, Log, Square, Sigmoid }
+public enum UnaryOp { Relu, Tanh, Exp, Log, Square, Sigmoid, Gelu }
 
 /// <summary>Elementwise binary op for <see cref="IComputeBackend.Zip"/> (forward). Backward is op-specific
 /// and composed from the accumulate primitives (AddInto/SubInto/MulAddInto/MinBackwardInto).</summary>
@@ -224,6 +224,17 @@ public sealed unsafe class ManagedBackend : IComputeBackend
         }
     }
 
+    /// <summary>
+    /// Φ(x), the part of a normal distribution below x: ½ · (1 + erf(x / √2)), with formula 7.1.26 of Abramowitz and Stegun, whose error
+    /// is at most 1.5e-7 in the error function. The kernel for the device has the same formula in 32 bits.
+    /// </summary>
+    internal static double NormalBelow(double x)
+    {
+        double z = Math.Abs(x) * 0.7071067811865476, t = 1 / (1 + 0.3275911 * z);
+        double above = 0.5 * t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) * Math.Exp(-z * z);
+        return x < 0 ? above : 1 - above;
+    }
+
     public void Map(UnaryOp op, ReadOnlySpan<float> x, Span<float> y)
     {
         switch (op)
@@ -234,6 +245,7 @@ public sealed unsafe class ManagedBackend : IComputeBackend
             case UnaryOp.Log: TensorPrimitives.Log(x, y); break;
             case UnaryOp.Square: TensorPrimitives.Multiply(x, x, y); break;
             case UnaryOp.Sigmoid: TensorPrimitives.Sigmoid(x, y); break;
+            case UnaryOp.Gelu: for (int i = 0; i < x.Length; i++) y[i] = (float)(x[i] * NormalBelow(x[i])); break;
             default: throw new ArgumentOutOfRangeException(nameof(op), op, null);
         }
     }
@@ -248,6 +260,7 @@ public sealed unsafe class ManagedBackend : IComputeBackend
             case UnaryOp.Log: for (int i = 0; i < x.Length; i++) dx[i] += dy[i] / x[i]; break;
             case UnaryOp.Square: for (int i = 0; i < x.Length; i++) dx[i] += 2f * x[i] * dy[i]; break;
             case UnaryOp.Sigmoid: for (int i = 0; i < x.Length; i++) dx[i] += y[i] * (1f - y[i]) * dy[i]; break;
+            case UnaryOp.Gelu: for (int i = 0; i < x.Length; i++) dx[i] += (float)((NormalBelow(x[i]) + x[i] * Math.Exp(-0.5 * x[i] * x[i]) * 0.3989422804014327) * dy[i]); break;
             default: throw new ArgumentOutOfRangeException(nameof(op), op, null);
         }
     }

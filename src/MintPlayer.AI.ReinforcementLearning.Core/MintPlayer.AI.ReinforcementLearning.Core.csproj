@@ -30,6 +30,7 @@
   <ItemGroup>
     <!-- Lets the test project contract-test internal mechanics (e.g. the n-step accumulator) directly. -->
     <InternalsVisibleTo Include="MintPlayer.AI.ReinforcementLearning.Tests" />
+    <InternalsVisibleTo Include="MintPlayer.AI.ReinforcementLearning.Bench" />
   </ItemGroup>
 
   <ItemGroup>
