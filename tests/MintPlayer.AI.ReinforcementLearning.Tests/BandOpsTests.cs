@@ -1,0 +1,153 @@
+using System.Text.Json;
+using MintPlayer.AI.ReinforcementLearning.Core.Nn;
+using MintPlayer.AI.ReinforcementLearning.Core.Numerics;
+using MintPlayer.AI.ReinforcementLearning.Core.Random;
+using MintPlayer.AI.ReinforcementLearning.Ilgpu;
+using static MintPlayer.AI.ReinforcementLearning.Tests.UNetOpsTests;
+
+namespace MintPlayer.AI.ReinforcementLearning.Tests;
+
+/// <summary>
+/// The operations of a network with bands (M78), each against PyTorch (<c>tools/generate_bands_goldens.py</c>), on the device
+/// against the autograd in 32 and 16 bits, and as ONNX in ONNX Runtime.
+/// </summary>
+public class BandOpsTests
+{
+    private const int C = 3, H = 6, W = 8;
+    private static readonly JsonElement Golden = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "bands_golden.json"))).RootElement;
+
+    private static Xoshiro256StarStar Rng(ulong seed = 7) => new(seed);
+    private static int[] Integers(JsonElement parent, string name) => [.. parent.GetProperty(name).EnumerateArray().Select(v => v.GetInt32())];
+
+    /// <summary>An operation without weights: its output and its input gradient.</summary>
+    private static void MatchesPyTorch(JsonElement g, Func<Tensor, int[], Tensor> operation)
+    {
+        int[] shape = Integers(g, "shape");
+        float[] data = ConvGoldenTests.Floats(g, "x");
+        var x = new Tensor(data, 2, data.Length / 2) { RequiresGrad = true };
+        var y = operation(x, shape);
+        y.Mul(new Tensor(ConvGoldenTests.Floats(g, "seed"), y.Shape)).Sum().Backward();
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "y"), y.Data, 1e-6, "output");
+        ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "dx"), x.Grad!, 1e-6, "input gradient");
+    }
+
+    // ── Permute and Reshape (#87) ──
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Permute_matches_PyTorch(int index)
+    {
+        var g = Golden.GetProperty("permute")[index];
+        MatchesPyTorch(g, (x, shape) => x.Permute(shape, Integers(g, "order")));
+    }
+
+    [Theory]
+    [InlineData(new[] { C, H, W }, new[] { 0, 2, 1 })]
+    [InlineData(new[] { C, H, W }, new[] { 2, 0, 1 })]
+    [InlineData(new[] { C * H, W }, new[] { 1, 0 })]
+    [InlineData(new[] { C, 2, 3, W }, new[] { 3, 1, 0, 2 })]
+    public void Permute(int[] shape, int[] order)
+    {
+        var a = new Conv1x1Layer(C, C, H, W, Rng());
+        int[] turned = [.. order.Select(axis => shape[axis])], opposite = [.. Enumerable.Range(0, order.Length).Select(axis => Array.IndexOf(order, axis))];
+        OnDeviceAndInOnnx(x => a.Forward(x).Permute(shape, order).Tanh(), turned, Named(a));
+
+        var there = a.Forward(new Tensor([.. Enumerable.Range(0, 2 * C * H * W).Select(i => i * 0.01f)], 2, C * H * W));
+        Assert.Equal(there.Data, there.Permute(shape, order).Permute(turned, opposite).Data);
+    }
+
+    [Fact]
+    public void A_layer_along_another_axis()
+    {
+        // The second layer divides its input into other channels than the first one made, which a file has to say.
+        var (a, along, b) = (new Conv1x1Layer(C, 4, H, W, Rng()), new WidthLinearLayer(4, W, H, 5, Rng(8)), new Conv1x1Layer(2, 3, W, 2 * 5, Rng(9)));
+        OnDeviceAndInOnnx(x => b.Forward(along.Forward(a.Forward(x).Permute([4, H, W], [0, 2, 1]))), [3, 1, 2 * W * 5], Named(a, along, b));
+    }
+
+    [Fact]
+    public void A_reshaped_result_that_others_read_too()
+    {
+        // Before and after: an activation that reads its own result, a layer that reads its input, and a sum.
+        var (a, b, c) = (new Conv1x1Layer(C, 4, H, W, Rng()), new Conv1x1Layer(8, 4, H, W / 2, Rng(8)), new Conv1x1Layer(4, 4, H, W, Rng(9)));
+        OnDeviceAndInOnnx(x =>
+        {
+            var y = a.Forward(x).Tanh();
+            var other = y.Reshape(x.Rows, 8, H, W / 2).Reshape(x.Rows, 4 * H * W);
+            return b.Forward(other).Add(c.Forward(y)).Add(y.Mul(other));
+        }, [4, H, W], Named(a, b, c));
+    }
+
+    [Fact]
+    public void A_reshaped_result_at_the_end_keeps_its_place()
+    {
+        var (a, b) = (new Conv1x1Layer(C, 4, H, W, Rng()), new Conv1x1Layer(4, 4, H, W, Rng(8)));
+        OnDeviceAndInOnnx(x => b.Forward(a.Forward(x).Relu()).Reshape(x.Rows, 4 * H, W).Reshape(x.Rows, 4 * H * W), [4, H, W], Named(a, b));
+    }
+
+    [Fact]
+    public void An_input_and_a_wrong_order_are_refused()
+    {
+        var x = Tensor.Zeros(1, C * H * W);
+        Assert.Throws<ArgumentException>(() => x.Permute([C, H, W], [0, 1]));
+        Assert.Throws<ArgumentException>(() => x.Permute([C, H, W], [0, 1, 1]));
+        Assert.Throws<ArgumentException>(() => x.Permute([C, H, W + 1], [0, 2, 1]));
+        Assert.Throws<ArgumentException>(() => x.SliceChannels(2, 2, C, H, W));
+    }
+
+    // ── SliceChannels (#88) ──
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void SliceChannels_matches_PyTorch(int index)
+    {
+        var g = Golden.GetProperty("slice")[index];
+        MatchesPyTorch(g, (x, s) => x.SliceChannels(g.GetProperty("at").GetInt32(), g.GetProperty("count").GetInt32(), s[0], s[1], s[2]));
+    }
+
+    [Fact]
+    public void A_gated_layer()
+    {
+        var a = new Conv1x1Layer(C, 8, H, W, Rng());
+        OnDeviceAndInOnnx(x =>
+        {
+            var both = a.Forward(x);
+            return both.SliceChannels(0, 4, 8, H, W).Mul(both.SliceChannels(4, 4, 8, H, W).Sigmoid());
+        }, [4, H, W], Named(a));
+    }
+
+    [Theory]
+    [InlineData(0, 2)] // the end is not used
+    [InlineData(3, 2)] // the beginning is not used
+    [InlineData(1, 1)]
+    public void Channels_that_nobody_takes_get_no_gradient(int from, int count)
+    {
+        var (a, b) = (new Conv1x1Layer(C, 5, H, W, Rng()), new Conv1x1Layer(count, 2, H, W, Rng(8)));
+        OnDeviceAndInOnnx(x => b.Forward(a.Forward(x).SliceChannels(from, count, 5, H, W).Relu()), [2, H, W], Named(a, b));
+    }
+
+    [Fact]
+    public void Slices_that_overlap_and_a_whole_beside_them()
+    {
+        var a = new Conv1x1Layer(C, 5, H, W, Rng());
+        OnDeviceAndInOnnx(x =>
+        {
+            var y = a.Forward(x);
+            return y.SliceChannels(0, 3, 5, H, W).ConcatChannels(y.SliceChannels(1, 2, 5, H, W), 3, 2, H, W).Add(y);
+        }, [5, H, W], Named(a));
+    }
+
+    [Fact]
+    public void Both_halves_together_are_the_original()
+    {
+        var x = new Tensor([.. Enumerable.Range(0, 2 * 4 * H * W).Select(i => i * 0.01f)], 2, 4 * H * W) { RequiresGrad = true };
+        var y = x.SliceChannels(0, 2, 4, H, W).ConcatChannels(x.SliceChannels(2, 2, 4, H, W), 2, 2, H, W);
+        Assert.Equal(x.Data, y.Data);
+        y.Sum().Backward();
+        Assert.All(x.Grad!, v => Assert.Equal(1f, v));
+    }
+}

@@ -326,7 +326,7 @@ public sealed partial class Tensor
         {
             EnsureGrad();
             Backend.Current.AddInto(Grad!, result.Grad!);
-        });
+        }, shape.Length > 1 && shape[0] == Shape[0] ? new ReshapeOp([.. shape[1..]]) : null);
     }
 
     private static void AccumulateGrad(Tensor tensor, float[] grad)

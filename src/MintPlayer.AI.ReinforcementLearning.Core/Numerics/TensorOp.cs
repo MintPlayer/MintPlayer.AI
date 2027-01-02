@@ -25,6 +25,15 @@ public sealed record TanhOp : TensorOp;
 /// <summary>The channels of b behind those of a. Parents: a, b.</summary>
 public sealed record ConcatOp(int ChannelsA, int ChannelsB, int Height, int Width) : TensorOp;
 
+/// <summary><paramref name="Count"/> channels of an image, beginning with <paramref name="From"/>. Parent: x.</summary>
+public sealed record SliceOp(int From, int Count, int Channels, int Height, int Width) : TensorOp;
+
+/// <summary>The same numbers with other sizes; the batch stays in front and is not in <paramref name="Shape"/>. Parent: x.</summary>
+public sealed record ReshapeOp(IReadOnlyList<int> Shape) : TensorOp;
+
+/// <summary>Another order of the axes of each example: axis k of the result is axis <c>Order[k]</c> of <paramref name="Shape"/>. Parent: x.</summary>
+public sealed record PermuteOp(IReadOnlyList<int> Shape, IReadOnlyList<int> Order) : TensorOp;
+
 /// <summary>A transposed convolution. Parents: input, weight, bias.</summary>
 public sealed record ConvTransposeOp(ConvTranspose2DShape Shape) : TensorOp;
 

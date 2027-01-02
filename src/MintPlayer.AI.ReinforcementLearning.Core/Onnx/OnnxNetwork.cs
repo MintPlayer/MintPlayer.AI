@@ -80,7 +80,7 @@ public sealed class OnnxNetwork
                 case GroupNormOp norm:
                     foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [norm.Channels]);
                     break;
-                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp:
+                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp or SliceOp or ReshapeOp or PermuteOp:
                     break;
                 default:
                     throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
@@ -107,7 +107,17 @@ public sealed class OnnxNetwork
         foreach (var tensor in _order)
         {
             values[tensor] = tensor == _output ? "output" : $"t{values.Count}";
-            int[] from = shapes[tensor.Parents[0]];
+            int[] from = Divided(shapes[tensor.Parents[0]], tensor.Op!);
+            // Here a picture is a row of numbers, and every operation says how it divides them. In a file the sizes belong to the numbers.
+            var read = values;
+            foreach (var (parent, dims) in tensor.Op is ConcatOp two ? [(tensor.Parents[0], from), (tensor.Parents[1], [two.ChannelsB, two.Height, two.Width])]
+                : tensor.Op is AddOp or MulOp ? [(tensor.Parents[0], from), (tensor.Parents[1], from)] : new[] { (tensor.Parents[0], from) })
+            {
+                if (tensor.Op is ReshapeOp || shapes[parent].SequenceEqual(dims) || read[parent] != values[parent]) continue;
+                string other = $"{values[tensor]}_{(parent == tensor.Parents[0] ? "a" : "b")}";
+                Resized(other, values[parent], dims);
+                read = new(read) { [parent] = other };
+            }
             shapes[tensor] = tensor.Op switch
             {
                 ConvOp { Shape: { IsPointwise: true } s } => [s.OutC, from[1], from[2]],
@@ -115,18 +125,27 @@ public sealed class OnnxNetwork
                 ConvTransposeOp { Shape: var s } => [s.OutC, s.OutH, s.OutW],
                 ConcatOp c => [c.ChannelsA + c.ChannelsB, c.Height, c.Width],
                 WidthLinearOp wide => [wide.Channels, wide.Height, wide.OutWidth],
+                SliceOp slice => [slice.Count, slice.Height, slice.Width],
+                ReshapeOp reshape => [.. reshape.Shape],
+                PermuteOp permute => [.. permute.Order.Select(axis => permute.Shape[axis])],
                 _ => from,
             };
             switch (tensor.Op)
             {
+                case ReshapeOp:
+                    Resized(values[tensor], read[tensor.Parents[0]], shapes[tensor]);
+                    break;
+                case SliceOp slice:
+                    Cut(values[tensor], read[tensor.Parents[0]], slice.From, slice.Count, axis: 1);
+                    break;
                 case WidthLinearOp:
-                    Wide(tensor);
+                    Wide(tensor, read);
                     break;
                 case GroupNormOp norm:
-                    Groups(tensor, norm, from);
+                    Groups(tensor, norm, from, read);
                     break;
                 default:
-                    graph.Message(1, Node(tensor, values));
+                    graph.Message(1, Node(tensor, read));
                     break;
             }
         }
@@ -141,7 +160,7 @@ public sealed class OnnxNetwork
         model.CopyTo(stream);
 
         // These two are several nodes, as PyTorch writes them, so that the weights have its names and sizes.
-        void Wide(Tensor tensor)
+        void Wide(Tensor tensor, Dictionary<Tensor, string> values)
         {
             string y = values[tensor];
             Add("Transpose", $"{y}_weight", [values[tensor.Parents[1]]]);
@@ -149,7 +168,22 @@ public sealed class OnnxNetwork
             Add("Add", y, [$"{y}_product", values[tensor.Parents[2]]]);
         }
 
-        void Groups(Tensor tensor, GroupNormOp norm, int[] shape)
+        // The size 0 means: as many examples as there were.
+        void Resized(string output, string input, int[] dims)
+        {
+            constants.Add(Sizes($"{output}_sizes", [0, .. dims]));
+            Add("Reshape", output, [input, $"{output}_sizes"]);
+        }
+
+        void Cut(string output, string input, int from, int count, int axis)
+        {
+            constants.Add(Sizes($"{output}_from", from));
+            constants.Add(Sizes($"{output}_to", from + count));
+            constants.Add(Sizes($"{output}_axis", axis));
+            Add("Slice", output, [input, $"{output}_from", $"{output}_to", $"{output}_axis"]);
+        }
+
+        void Groups(Tensor tensor, GroupNormOp norm, int[] shape, Dictionary<Tensor, string> values)
         {
             // GroupNormalization came after this opset: normalize every group as if it were a channel. A size of 0 means: as it was.
             string y = values[tensor];
@@ -168,6 +202,28 @@ public sealed class OnnxNetwork
         }
 
         void Add(string kind, string output, string[] inputs, params ProtoMessage[] attributes) => graph.Message(1, NodeOf(kind, output, inputs, attributes));
+    }
+
+    /// <summary>How an operation divides one example of its first input, when that has the sizes <paramref name="dims"/> in the file.</summary>
+    private static int[] Divided(int[] dims, TensorOp op)
+    {
+        return op switch
+        {
+            ConvOp { Shape: { IsPointwise: true } s } => Channels(s.InC),
+            ConvOp { Shape: var s } => [s.InC, s.InH, s.InW],
+            ConvTransposeOp { Shape: var s } => [s.InC, s.InH, s.InW],
+            ConcatOp c => [c.ChannelsA, c.Height, c.Width],
+            WidthLinearOp wide => [wide.Channels, wide.Height, wide.Width],
+            SliceOp slice => [slice.Channels, slice.Height, slice.Width],
+            ChannelOffsetOp offset => [offset.Channels, offset.Height, offset.Width],
+            BatchNormOp norm => Channels(norm.Channels),
+            GroupNormOp norm => Channels(norm.Channels),
+            PermuteOp permute => [.. permute.Shape],
+            _ => dims,
+        };
+
+        // These know their channels, but not how high and wide the image is.
+        int[] Channels(int channels) => dims.Length == 3 && dims[0] == channels ? dims : [channels, 1, dims.Aggregate(1, (a, b) => a * b) / channels];
     }
 
     private static ProtoMessage NodeOf(string kind, string output, IEnumerable<string> inputs, IEnumerable<ProtoMessage> attributes)
@@ -213,6 +269,10 @@ public sealed class OnnxNetwork
             case ConcatOp:
                 kind = "Concat";
                 attributes.Add(Attribute("axis", 2).Int(3, 1));
+                break;
+            case PermuteOp permute:
+                kind = "Transpose";
+                Integers("perm", [0, .. permute.Order.Select(axis => axis + 1)]);
                 break;
             case ReluOp:
                 kind = "Relu";

@@ -27,9 +27,10 @@ public class UNetOpsTests
 
     /// <summary>
     /// A small network from [N, C·H·W], recorded with one example and run with three. The gradients have to be those of the
-    /// autograd, the same to the last bit when memory is not given out again, and the ONNX file has to give the same output.
+    /// autograd, the same to the last bit when memory is not given out again, and close to them in 16 bits. The ONNX file has to
+    /// give the same output. The memory of the graph is filled with what is not a number first, so nothing reads what was not written.
     /// </summary>
-    private static void OnDeviceAndInOnnx(Func<Tensor, Tensor> network, int[] outputShape, params (string Name, Tensor Tensor)[] weights)
+    internal static void OnDeviceAndInOnnx(Func<Tensor, Tensor> network, int[] outputShape, params (string Name, Tensor Tensor)[] weights)
     {
         const int n = 3;
         int size = outputShape.Aggregate(1, (a, b) => a * b);
@@ -63,6 +64,15 @@ public class UNetOpsTests
         }
         Assert.Equal(results[0], results[1]);
 
+        using (var half = new DeviceGraphTrainer(backend, loss, recorded, parameters, [], n, new(HalfPrecision: true)))
+        {
+            var (_, gradients) = half.DebugGradients(batch);
+            for (int i = 0; i < parameters.Length; i++)
+                if (parameters[i].Grad!.Any(v => Math.Abs(v) >= 1e-6)) ConvGoldenTests.Close(parameters[i].Grad!, gradients[i], 3e-2, $"{weights[i].Name} in 16 bits");
+            using var forward = half.CreateForward(output, recorded[0], n, average: false);
+            ConvGoldenTests.Close(expected.Data, forward.Run(batch[0]), 1e-2, "output in 16 bits");
+        }
+
         using var file = new MemoryStream();
         var onnx = new OnnxNetwork(output, recorded[0], [C, H, W], weights);
         onnx.Write(file, "test");
@@ -74,7 +84,7 @@ public class UNetOpsTests
         for (int i = 0; i < parameters.Length; i++) Assert.Equal(before[i], parameters[i].Data);
     }
 
-    private static (string, Tensor)[] Named(params IModule[] layers) => layers.SelectMany((l, i) => l.Parameters().Select((p, k) => ($"layer{i}.{k}", p))).ToArray();
+    internal static (string, Tensor)[] Named(params IModule[] layers) => layers.SelectMany((l, i) => l.Parameters().Select((p, k) => ($"layer{i}.{k}", p))).ToArray();
 
     [Theory]
     [InlineData(2, 2, 2, 2, 0, 0)]

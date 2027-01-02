@@ -220,6 +220,8 @@ public sealed class DeviceGraphTrainer : IDisposable
     {
         lock (_backend.DeviceLock)
         {
+            _graph.AllocateMemory();
+            _graph.Spoil();
             Gradients(inputs);
             var all = new float[_trainable];
             if (_options.HalfPrecision) _backend.ScaleBy(_gradients.View, 1f / _graph.Scale);

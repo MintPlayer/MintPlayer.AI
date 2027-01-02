@@ -24,6 +24,7 @@ internal interface IDeviceGraph : IDisposable
     long PeakBytes { get; }
     float Scale { get; set; }
     void AllocateMemory();
+    void Spoil();
     V View(Slot slot);
     void Run();
     void Total(V values, V rows, V blocks, V total, RowSum what, float scale);
@@ -91,6 +92,8 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             _losses.AddRange(root.Op is LossSumOp sum ? root.Parents.Zip(sum.Factors) : [(root, 1f)]);
         Factors = _losses.Select(l => l.Factor).ToArray();
         foreach (var node in order) Count(node);
+        // Whoever reads the output does so after the last step. Its place may be that of a result with other readers.
+        if (root.Op is ReshapeOp) _readers[Source(root)]++;
         if (!backward && inputs.Select((input, i) => (input, i)).FirstOrDefault(p => !order.Any(n => n.Parents.Contains(p.input))) is { input: { } unused, i: var at0 })
             throw new ArgumentException($"The output does not use input {at0} ({string.Join('x', unused.Shape)}).");
         if (_losses.Any(l => l.Loss.Op is not LossOp)) throw new NotSupportedException("To train a network, its recording has to end with a loss.");
@@ -127,6 +130,9 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     public float Scale { get; set; } = 1f;
 
     public void AllocateMemory() => _memory ??= _backend.Accelerator.Allocate1D<float>(_peak);
+
+    /// <summary>For tests: every number that is read before something is written there becomes visible in the outcome.</summary>
+    public void Spoil() => _memory!.View.MemSet(_backend.Accelerator.DefaultStream, 0xFF); // all ones: not a number, in 32 and in 16 bits
 
     public V View(Slot slot) => _memory!.View.SubView(slot.Offset, slot.Length);
 
@@ -196,8 +202,15 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>One reader fewer; after the last one the place is free.</summary>
     private void Done(Tensor tensor)
     {
-        if (_stored.ContainsKey(tensor) || --_readers[tensor] > 0) return;
+        if (_stored.ContainsKey(tensor) || --_readers[Source(tensor)] > 0) return;
         Release(_values[tensor]);
+    }
+
+    /// <summary>The result whose place this one has: a <see cref="ReshapeOp"/> has none of its own, and the two are read as one.</summary>
+    private static Tensor Source(Tensor tensor)
+    {
+        while (tensor.Op is ReshapeOp) tensor = tensor.Parents[0];
+        return tensor;
     }
 
     // ── reading the graph ──
@@ -226,10 +239,17 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
     /// <summary>How often each result is read, in the forward and in the backward direction, and whether the graph can be done at all.</summary>
     private void Count(Tensor node)
     {
-        void Reads(Tensor tensor) => _readers[tensor] = _readers.GetValueOrDefault(tensor) + 1;
+        void Reads(Tensor tensor) => _readers[Source(tensor)] = _readers.GetValueOrDefault(Source(tensor)) + 1;
         var (op, parents) = (node.Op, node.Parents);
         switch (op)
         {
+            case ReshapeOp: // reads nothing; its own readers count for what it is made from
+                if (parents[0].Parents.Count == 0) throw new NotSupportedException($"A tensor of {string.Join('x', parents[0].Shape)} gets other sizes, but only the results of a network can. Give an input the right sizes, and a parameter to the operation that uses it.");
+                _readers.TryAdd(Source(node), 0);
+                break;
+            case PermuteOp or SliceOp:
+                Data(parents[0]);
+                break;
             case AddOp:
                 Data(parents[0]);
                 Data(parents[1]);
@@ -349,9 +369,25 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             return;
         }
 
+        if (node.Op is ReshapeOp)
+        {
+            _values[node] = from;
+            return;
+        }
+
         var to = _values[node] = Allocate(node);
         switch (node.Op)
         {
+            case PermuteOp permute:
+                var axes = new AxisOrder(permute.Shape, permute.Order);
+                _steps.Add(() => _backend.Permute(Of(from), Of(to), axes));
+                break;
+            case SliceOp slice:
+            {
+                int all = from.Length / _batch, some = to.Length / _batch, at = slice.From * slice.Height * slice.Width;
+                _steps.Add(() => _backend.CopyBlocks(Of(from), all, at, Of(to), some, 0, some, _batch));
+                break;
+            }
             case AddOp:
                 var other = _values[node.Parents[1]];
                 _steps.Add(() => _backend.AddTo(Of(from), Of(other), Of(to)));
@@ -505,6 +541,37 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         var x = node.Parents[0];
         switch (node.Op)
         {
+            case ReshapeOp:
+                Give(x, d);
+                break;
+            case PermuteOp permute:
+            {
+                var back = Numbers(d.Length);
+                var axes = AxisOrder.Opposite(permute.Shape, permute.Order);
+                _steps.Add(() => _backend.Permute(Of(d), Of(back), axes));
+                Release(d);
+                Give(x, back);
+                break;
+            }
+            case SliceOp slice:
+            {
+                int some = d.Length / _batch, all = slice.Channels * slice.Height * slice.Width, first = slice.From * slice.Height * slice.Width;
+                if (x.Parents.Count > 0 && _grads.TryGetValue(x, out var present))
+                    _steps.Add(() => _backend.AddBlocks(Of(d), some, Of(present), all, first, _batch));
+                else if (x.Parents.Count > 0)
+                {
+                    // The channels that nobody takes have no gradient. Their place still holds what was there before.
+                    var whole = _grads[x] = Numbers((long)all * _batch);
+                    _steps.Add(() =>
+                    {
+                        _backend.Mark("clear");
+                        _memory!.View.SubView(whole.Offset, whole.Floats).MemSetToZero(_backend.Accelerator.DefaultStream);
+                        _backend.CopyBlocks(Of(d), some, 0, Of(whole), all, first, some, _batch);
+                    });
+                }
+                Release(d);
+                break;
+            }
             case AddOp:
                 if (NeedsGradient(x) && NeedsGradient(node.Parents[1]))
                 {
