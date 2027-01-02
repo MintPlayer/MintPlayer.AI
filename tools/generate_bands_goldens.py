@@ -5,7 +5,7 @@
 Every case has a seed of its own, so that a new one changes no other.
 """
 import json, os
-import torch
+import torch, torch.nn.functional as F
 
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'tests', 'MintPlayer.AI.ReinforcementLearning.Tests', 'Fixtures', 'bands_golden.json')
 
@@ -48,13 +48,48 @@ def with_weights(seed, shape, sizes, operation, **settings):
 
 
 def bands(seed, channels, height, ins, outs):
-    def operation(x, weight, bias):
-        parts, tables = x.split(ins, -1), weight.split([i * o for i, o in zip(ins, outs)])
-        return torch.cat([p @ w.reshape(i, o) for p, w, i, o in zip(parts, tables, ins, outs)], -1) + bias
-    return with_weights(seed, (channels, height, sum(ins)), dict(weight=(sum(i * o for i, o in zip(ins, outs)),), bias=(sum(outs),)), operation, ins=ins, outs=outs)
+    return with_weights(seed, (channels, height, sum(ins)), dict(weight=(sum(i * o for i, o in zip(ins, outs)),), bias=(sum(outs),)),
+                        lambda x, weight, bias: band_linear(x, weight, bias, ins, outs), ins=ins, outs=outs)
+
+
+def band_linear(x, weight, bias, ins, outs):
+    parts, tables = x.split(ins, -1), weight.split([i * o for i, o in zip(ins, outs)])
+    return torch.cat([p @ w.reshape(i, o) for p, w, i, o in zip(parts, tables, ins, outs)], -1) + bias
+
+
+def network(seed, weights, x, out, forward):
+    """A whole network: weights in the layout of this library, output, L1 loss with weights, and the gradient of every weight."""
+    torch.manual_seed(seed)
+    weights = {name: (0.5 * torch.randn(*size)).requires_grad_() for name, size in weights.items()}
+    x, target, each = torch.randn(2, *x), torch.randn(2, *out), 1 + torch.rand(2, *out)
+    y = forward(x, weights)
+    loss = (each * (y - target).abs()).mean()
+    loss.backward()
+    return dict(n=2, inputs=[numbers(t) for t in (x, target, each)], output=numbers(y), loss=loss.item(),
+                weights={n: numbers(w) for n, w in weights.items()}, gradients={n: numbers(w.grad) for n, w in weights.items()})
+
+
+def mixer(seed, ins=[2, 5, 3], outs=[3, 6, 4], d=4, t=6, blocks=2):
+    """Networks/MixerNet.cs."""
+    b, each = len(ins), [d] * len(ins)
+    weights = {'split.weight': (sum(ins) * d,), 'split.bias': (b * d,)}
+    for i in range(blocks):
+        weights |= {f'time{i}.weight': (d * 3, 2 * d), f'time{i}.bias': (2 * d,), f'bands{i}.weight': (b, b), f'bands{i}.bias': (b,)}
+    weights |= {'join.weight': (sum(outs) * d,), 'join.bias': (sum(outs),)}
+
+    def forward(x, w):
+        y = band_linear(x, w['split.weight'], w['split.bias'], ins, each).reshape(-1, t, b, d).permute(0, 3, 2, 1)
+        for i in range(blocks):
+            kernel = w[f'time{i}.weight'].T.reshape(2 * d, d, 1, 3)
+            y = y + F.glu(F.conv2d(y, kernel, w[f'time{i}.bias'], padding=(0, 1 << i), dilation=(1, 1 << i)), 1)
+            y = y + (y.transpose(2, 3) @ w[f'bands{i}.weight'] + w[f'bands{i}.bias']).transpose(2, 3)
+        return band_linear(y.permute(0, 3, 2, 1).reshape(-1, 1, t, b * d), w['join.weight'], w['join.bias'], each, outs)
+
+    return network(seed, weights, (1, t, sum(ins)), (1, t, sum(outs)), forward)
 
 
 golden = dict(
+    mixer=mixer(101),
     bands=[bands(21, 2, 3, [1, 4, 2, 7], [3, 3, 3, 3]), bands(22, 1, 4, [3, 3], [1, 6]), bands(23, 2, 2, [5, 5, 5], [5, 5, 5])],
     permute=[permute(1, (3, 4), (1, 0)), permute(2, (3, 4, 5), (0, 2, 1)), permute(3, (3, 4, 5), (2, 0, 1)), permute(4, (2, 3, 4, 5), (3, 1, 0, 2))],
     slice=[cut(11, (4, 3, 5), 0, 2), cut(12, (4, 3, 5), 2, 2), cut(13, (5, 2, 3), 1, 3)],
