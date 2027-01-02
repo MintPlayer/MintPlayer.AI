@@ -5,7 +5,7 @@
 branch `m78-bands-attention-growth` · investigated by a three-agent sweep · builds on
 [`UNET_GRAPH_PRD.md`](UNET_GRAPH_PRD.md) (M77)*
 
-**Status: planned, nothing built.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
+**Status: the plan is agreed with the owner (2027-01-02); building has begun.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
 reading the code, and nothing was run. What was not checked says so.
 
 ## 1. Summary
@@ -20,12 +20,14 @@ ran into.
 | #87 | `Permute`, and `Reshape` in the graph | medium | both designs |
 | #88 | `SliceChannels` | small | both designs |
 | #89 | `BandLinear` | medium | both designs |
-| #90 | `RmsNorm` | small | `attention` |
+| #90 | `RmsNorm`, and with it `BandRmsNorm` (D6) | small | `attention` |
 | #91 | `Gelu` | small | `attention` |
 | #92 | `Attention`, with rotary positions | **large** | `attention` |
 | #93 | Net2Net for convolutions | medium | Mintbeats' `SplitGrowth.cs` |
 
-- **#86 comes first.** Recording without computing touches every operation, so the new ones are then written for it at once.
+- **#87, #88 and #89 come first** (owner, 2027-01-02), because both designs need them. Recording without computing (#86) touches every
+  operation, so those three are changed once more when it comes.
+- **A published BS-RoFormer must be loadable** (D6). Converting a real file and training one at full size are not part of this.
 - **#92 is the only real risk**, in time and in memory. It comes last, so that all else is finished whatever it brings.
 - **The note network must give exactly what it gives now**, to the last bit, on the same machine (§7).
 - Five issue texts need a correction or an addition; §3 lists them.
@@ -33,20 +35,29 @@ ran into.
 ## 2. The networks that prove it
 
 Two small networks go into the test project next to `NoteNet` and `SplitterNet`. Together they use every new operation.
+`AttentionNet` has the shape of a published BS-RoFormer, made in PyTorch and compared here.
 
 ```
 MixerNet                                              AttentionNet
-sound [N, 1, T, W]        W = all bands in a row      the same start and end
-BandLinear  W -> B*D      every band to D numbers
-Reshape     [T, B, D]     Permute -> [D, B, T]        channels x bands x time
-x + gate(conv along T)    SliceChannels: a * sig(b)   x + Attention along T   (RmsNorm before, a gate for each head)
-Permute     [D, T, B]                                 Permute, the same
-x + WidthLinear over B                                x + Attention along B
-                                                      x + Conv1x1, Gelu, Conv1x1 (RmsNorm before)
-Permute back, Reshape
-BandLinear  B*D -> W2     every band to its answer
-loss = L1
+sound [N, 1, T, W]        W = all bands in a row      sound [N, 1, T, W]
+BandLinear  W -> B*D      every band to D numbers     BandRmsNorm, BandLinear W -> B*D
+Reshape     [T, B, D]     Permute -> [D, B, T]        the same: channels x bands x time
+x + gate(conv along T)    SliceChannels: a * sig(b)   x + Attention along T
+Permute     [D, T, B]                                 x + Conv1x1, Gelu, Conv1x1 (RmsNorm before)
+x + WidthLinear over B                                Permute, and the same two along B
+Permute back, Reshape                                 Permute back, RmsNorm, Reshape
+BandLinear  B*D -> W2     every band to its answer    BandLinear, Tanh, then a GLU for each band:
+loss = L1                                             BandLinear (values) * Sigmoid(BandLinear (gates))
 ```
+
+**Attention in `AttentionNet`**, as published: `RmsNorm`; Q, K and V by `Conv1x1` **without bias**; positions on Q and K; the outcome of each
+head times a gate `Sigmoid(Conv1x1)`, one number for each head and place, **with** bias; and a last `Conv1x1` without bias.
+
+- **The bands are unequal**, and there are **two versions with different heads** (for instance 2 heads of 8 and 3 of 6), so that 4 × 32 is
+  nowhere fixed. Heads times their size differs from D, as in the published network (8 × 64 and 256).
+- **The gate of each head** counts for all numbers of that head. `GateHeads` multiplies with it without repeating it first (§4.10).
+- **The GLU is per band:** the last layer of a published network makes twice the numbers for each band, and the second half of *that band* is
+  the gate. Two `BandLinear`s give the same, so no operation is added. Whoever converts a file splits that weight in two.
 
 Full size, for the measurements: D = 128, B = 62, T = 517, batch 4, 4 heads of 32 numbers. The issue does not say how many
 numbers a head has; 32 is an assumption. Mintbeats' trials may change these sizes.
@@ -88,6 +99,8 @@ D = `DeviceGraph.cs`, T = `DeviceGraphTrainer.cs`, G = `IlgpuBackend.Graph.cs`, 
 | The cuBLAS call takes many products at once, but the factor is fixed at 1 and all three sides have one kind of number | N:77-83 | Attention in 16 bits wants a factor `1/√d` and a 32-bit outcome |
 | ONNX is written in opset 17 | O:18 | `Gelu` (20), `RMSNormalization` and `Attention` (23) are too new. `ReduceL2` still has its axes as an attribute. *From memory; S7 checks* |
 | `SplitGrowth` resets the moments of AdamW, and grows the weights and their average with the same seed | `SplitCampaign.cs:136-155` (Spark) | Ours has to be repeatable from a seed |
+| Every layer has a bias: three parents on the CPU, on the card and in ONNX. The layout of our own product can already do without | `TensorImageOps.cs:16`, D:297-332, O:62, G:87 | Q, K and V of a published network have none. A bias kept at zero gives the same output, but training would move it (§4.8) |
+| rotary_embedding_torch 0.9.2 pairs neighbours: 0 with 1, 2 with 3, over the whole size of a head; places count from 0; base 10,000 | `rotate_half` and `apply_rotary_emb`, *read* | That is the custom we follow |
 | No layer with a residual block exists in the library | | "Deeper" is a helper for the last norm of a block, not a block |
 
 ## 4. Design
@@ -122,7 +135,7 @@ using (GradMode.ShapesOnly())
 - `BatchNorm2D` leaves its statistics alone. That is more correct than now, but different, and so a reason for the option.
 
 Expected for the U-Net of the issue: **10.9 GB becomes about the size of its weights and inputs**, and the peak of 7 GB for each
-recording goes too. Measured in M78.1.
+recording goes too. Measured in M78.5.
 
 ### 4.3 `Reshape` and `Permute` (#87)
 
@@ -173,7 +186,7 @@ is five times that.
 ONNX: for each block `Slice`, `MatMul` and `Add`, then `Concat` in groups of at most 6. The file keeps one weight and one
 bias, so that `Read` gives them back; slices of the weight are constants that a runtime works out once.
 
-### 4.6 `RmsNorm` (#90)
+### 4.6 `RmsNorm` and `BandRmsNorm` (#90)
 
 `RmsNormOp(Channels, Pixels, Epsilon)`, with one `gamma` for each channel.
 
@@ -183,11 +196,15 @@ bias, so that `Read` gives them back; slices of the weight are constants that a 
 - **ONNX:** `ReduceL2`, `Max`, `Div`, `Mul`. In a file that is converted to 16 bits, 1e-12 becomes 0 and a silent place gives `0/0`.
   Mintbeats already calculates this norm in 32 bits in its export. The documentation says that these steps have to stay so.
 
+**`BandRmsNorm(gamma, sizes, channels, height)`** (D6) is the same along the width, within each band apart: `x / ‖x in the band‖ · √size · gamma`, with one
+`gamma` for each number that goes in, and the size of **that band** under the root (8 to 516). `BandRmsNormOp` has the sizes, as `BandLinear` has. It
+goes through the bands in one step of the graph, in the way that S2 chooses for `BandLinear`. Gradient at silence, 32-bit sums and ONNX steps are as above.
+
 ### 4.7 `Gelu` (#91)
 
 - `erf` by formula 7.1.26 of Abramowitz and Stegun, with an error of at most 1.5e-7 *(from memory; S4 measures it)*. If PyTorch's
   fixture asks for more, the CPU gets a more exact one, and the error of the card is written down.
-- The gradient is `Φ(x) + x·φ(x)`, from the input, which is kept for it.
+- The gradient is `Φ(x) + x·φ(x)`, from the input, which is kept for it. Its result is not kept but made again (§4.10).
 - ONNX: `Div`, `Erf`, `Add`, `Mul`, `Mul`.
 
 ### 4.8 `Attention` (#92)
@@ -230,13 +247,30 @@ each, a step takes about 0.7 s with ours and 0.1 to 0.2 s with the libraries. So
 **Softmax** takes the largest score of a row off first. Tables and sums have 32 bits in 16-bit mode too, unless S5 shows that it costs
 too much. The factor `1/√d` goes into the product, before anything can overflow.
 
-**Rotary positions** turn neighbouring pairs, (0,1), (2,3), …, by `place · base^(−2i/d)`. That is what the published networks do
-(*read* in Mintbeats' export of BS-RoFormer). There is another custom that pairs the first half with the second, so the
-documentation names ours. `d` has to be even.
+**Rotary positions** turn neighbouring pairs, (0,1), (2,3), …, by `place · base^(−2i/d)`, over the whole size of a head, on Q and K only. That is
+what the published networks do (*read* in rotary_embedding_torch 0.9.2 and in Mintbeats' export). There is another custom that pairs the
+first half with the second, so the documentation names ours, and a fixture is made with that package. `d` has to be even.
+
+**A layer without a bias:** `Conv1x1(weight, null, …)` and `Conv1x1Layer(…, bias: false)`. The result then has two parents, the card takes no step
+for the bias or its gradient, and ONNX writes a `Conv` with two inputs. Only `Conv1x1` gets this, because only those layers need it. With a
+bias everything runs as now, to the last bit.
 
 **ONNX:** `Reshape`, `Transpose`, the turning with tables of cosines and sines as constants, `MatMul`, `Softmax`, `MatMul` and back. A table of
 more than 128 MB for one example is cut into groups of rows, because a browser's graphics interface refuses larger pieces *(from memory)*.
 Mintbeats had to do the same by hand, 8 bands at a time.
+
+**Too large is refused at the start** (rule 5 of D4). Today the memory of the graph is taken at the first step (T:203), and nothing compares it with the
+card. The constructor will:
+
+1. add up weights, gradients, moments, average, intermediate results and tables;
+2. compare that with the **free memory of the card itself**, and throw with all of these sizes if it does not fit;
+3. **take all of it at once**, so that no other program can take it between the check and the first step;
+4. look at the free memory again: it must have gone down by about as much.
+
+Trying to take it is not enough. On Windows a request that is too large can succeed with ordinary memory. A trial of the owner in PyTorch seemed to do
+that: steps took seconds instead of 0.4 s, without an error. I could find no function for free memory in ILGPU 1.5.3, so this takes one call to CUDA of our
+own. It holds for every network, and for `CreateForward`. Because making a trainer now takes the memory, **working out the sizes alone** becomes a
+function of its own, for `graph-bench memory` and for the early total of §4.10.
 
 ### 4.9 Growing convolution networks (#93)
 
@@ -266,24 +300,76 @@ Net2Net.Quiet(blockNorm, 0.01f);                            // the last norm of 
 - The functions for `Linear` stay as they are. What to do with the moments of AdamW remains the caller's choice; the documentation says that
   Mintbeats starts them again.
 
+### 4.10 Keeping less for the way back
+
+The table of attention is not the largest thing. One result of 128 × 62 × 517 for batch 4 takes 33 MB in 16 bits, and a block keeps many. The
+feed-forward layers, with 4 times the channels as in the published code, keep the most. *Calculated* for the network of rule 4 in D4:
+
+| | As in §4.6 to §4.8 alone | With the savings below |
+|---|---|---|
+| Kept by 5 blocks | 5.3 to 5.9 GB | **3.6 to 4.3 GB** |
+| Tables | 0.13 | 0.13 |
+| The two ends: bands, GLU, loss | about 0.8 | about 0.8 |
+| Weights, gradients, moments, average (7.7 million weights) | about 0.15 | about 0.15 |
+| Gradients on their way | not calculated | not calculated |
+
+The range depends on whether `RmsNorm` has to keep its input as well as its result.
+
+- **GELU is made again.** Only its input is kept. On the way back the layer behind it gets the result again, **from the same stored 16-bit numbers and with the
+  same kernel**, so the same bits.
+- **The gate of a head is kept once**, not 32 times: `GateHeads(gate, heads, channels, height, width)`, a product in which one number counts for a whole head. An
+  operation like the others, with its place in ONNX (`Reshape`, `Mul`, `Reshape`).
+- **The result must be the same to the last bit** as when everything is kept, in 32 and in 16 bits. An internal switch keeps everything, for that test.
+
+**The limit is 5.5 GB for everything together** (owner). By this calculation it is close, so the total is worked out as soon as the operations describe
+themselves, without the card. **If batch 4 does not fit, the rule becomes batch 2 with the gradients of two batches added up** (#81). Nothing in this network normalizes
+over the batch, so that is the same gradient except for rounding. Both totals go in §10. Recomputing whole blocks is
+[#94](https://github.com/MintPlayer/MintPlayer.AI/issues/94) and not part of this.
+
 ## 5. Decisions
 
-The plan follows these unless the owner says otherwise. **D5 and D6 are the ones to look at.**
+The plan follows these unless the owner says otherwise.
 
 | | Question | Default, and why |
 |---|---|---|
 | **D1** | Are #90 to #92 built now? Their texts say that they can wait for the comparison of the designs | **Yes**: the owner asked for all eight in one pull request (2027-01-02). They come last |
 | **D2** | What is the gradient of `RmsNorm` at a place with only zeros? | **Zero.** PyTorch's formula multiplies by 10¹² there, which would ruin a step. Everywhere else ours is PyTorch's |
 | **D3** | Do image operations also accept `[N, C, H, W]`? | No. They take sizes as arguments, and the ONNX writer puts a `Reshape` where it is needed |
-| **D4** | When is attention fast enough? | The issue asks only to write the time down. **Stop and ask above twice PyTorch's step**, with the libraries, in the same precision, on the same cool card |
-| **D5** | `SplitGrowth.cs` and `RecordedGraph` are in MintPlayer.Spark, which takes this library from NuGet. Are they replaced in this task? | **Not in this pull request**, because the package must be published first. That `SplitGrowth` *can* be replaced is proved on a temporary copy, as in D3 of M77. Replacing it is a change in Spark, after the release |
-| **D6** | In a published BS-RoFormer each band is normalized **before** its first layer, over the numbers of that band alone. #90 normalizes over channels, so it cannot do that. Is a norm per band added? | **No**, no issue asks for it, and a network of our own can do without. But **loading a published BS-RoFormer would need it**, and that is the reason that #91 gives for GELU |
+| **D4** | What does attention have to do before this is merged? | **Decided by the owner (2027-01-02): correct, safe and within the memory; speed does not block.** The rules are below the table |
+| **D5** | Who replaces `SplitGrowth.cs` and `RecordedGraph` in MintPlayer.Spark, and when? | **Decided by the owner (2027-01-02): this pull request is built and merged first, and a new version released. Right after that, the work in MintPlayer.Spark moves to that version in its own pull request.** Nothing is changed in Spark from here. That `SplitGrowth` can be replaced is proved on a temporary copy, as in D3 of M77 |
+| **D6** | Must a published BS-RoFormer be loadable? | **Decided by the owner (2027-01-02): yes.** So a norm per band, `Conv1x1` without bias, a GLU per band and the positions of rotary_embedding_torch, proved with a small network of that shape from PyTorch: the same output and gradients. This goes further than the eight issues ask. Converting a real file and training Mega 53 at full size stay out |
 | **D7** | Is recording without computing the normal way? | No, an option. It changes the starting statistics of a network with `BatchNorm2D` |
+| **D8** | How do 5 blocks fit? | **Decided by the owner (2027-01-02): by keeping less per layer** (§4.10), tested with a feed-forward of 4 times the channels. Recomputing whole blocks is #94 |
+
+**For whoever moves MintPlayer.Spark to the new version (D5):** `RecordedGraph` has to go **in the same change**. It reads the private fields
+`<Data>k__BackingField` and `_backwardFn` of `Tensor` by name, and throws `MissingFieldException` when #86 removes one. `GradMode.ShapesOnly()` takes its place. `SplitGrowth`
+can go at the same time, with `ChannelMap`, `Net2Net.Widen` and `Net2Net.Quiet`. The trainer now takes its memory when it is made.
+
+**The rules of D4. These block the merge; if one cannot be met, stop and ask:**
+
+1. Output and gradients match PyTorch in 32 and in 16 bits, within the limits of §7, which are written down before anything is built.
+2. The same answer on every path, within those limits: with and without NVIDIA's libraries, on the CPU, and for pieces of any size, also
+   when the last one is smaller.
+3. Safe in 16 bits: large scores do not overflow in the softmax. Tested with extreme values, not only with random ones.
+4. A whole training step of a network with 5 blocks (time and bands, feed-forward of 4 times the channels, batch 4, 62 bands, 517 moments, 4 heads of 32,
+   16 bits) takes **at most 5.5 GB** of the 6 GB card, **measured**; if batch 4 cannot, then batch 2 with two batches added up (§4.10). The table is never kept whole, so what is kept grows with the length of the sound and not with its square.
+5. What does not fit says so **before the training starts**, with the sizes in the message, and the memory is taken when the trainer is made. It never quietly uses a smaller batch, another
+   precision or an approximation.
+
+**Speed does not block:**
+
+- A whole training step is measured next to PyTorch, on the same card and with the same sizes, with and without NVIDIA's libraries. All numbers go in §10.
+- Slower than twice PyTorch: one round on the slowest kernel, then merge, and file an issue with the measurements and the command that repeats
+  them. It says: *"Must be solved or consciously accepted by the owner before a long training with attention begins."*
+- Correctness is never given up for speed.
+- The operation, its description and the saved files say nothing about how it is calculated (pieces, libraries, precision of the tables), so that a faster
+  kernel can replace it later.
 
 ## 6. Spikes
 
-Throwaway code stays out of the pull request; the results go in §10. **S2, S3, S5 and S6 need the RTX 3060 to themselves.** On
-2027-01-02 it was fully in use by a Python process, probably Mintbeats' trials, so look first. S1, S4 and S7 need no card.
+Throwaway code stays out of the pull request; the results go in §10. **S2, S3, S5 and S6 need the RTX 3060 to themselves. Since 2027-01-02 it is assigned
+to the work in MintPlayer.Spark, so they wait until the owner gives it free**, as do `graph-hash` on the card and all tests with `MINTPLAYER_TEST_GPU=1`. S1, S4, S7 and S8 need
+no card.
 
 | | Question | Method | Decides |
 |---|---|---|---|
@@ -292,28 +378,36 @@ Throwaway code stays out of the pull request; the results go in §10. **S2, S3, 
 | **S3** | What does `Permute` cost, and can attention read channels that lie far apart? | 128×62×517, batch 4, all orders that the networks use; one attention product with the numbers as they lie, and with them moved together first | The kernel; whether §4.8 works without moving numbers |
 | **S4** | How exact are our `erf` and a small `RmsNorm`? | `erf` against 64 bits, from −10 to 10; `RmsNorm` in 16 bits with places that are silent or nearly so, and how many steps the loss scale then skips | The formula; whether 16 bits need a higher limit than 1e-12 |
 | **S5** | What does attention cost, in which precision? | One layer along time and one along the bands, forward and backward: our kernels, cuBLAS in TF32, and 16 bits with tables in 32 and in 16. Does cuBLAS accept 16-bit input with a 32-bit outcome? | The precision of the tables; the numbers that the issue asks for |
-| **S6** | And PyTorch? | The same layers and the whole `AttentionNet` in PyTorch, 32 and 16 bits, time and peak of memory, on the same day | D4 |
+| **S6** | And PyTorch? | The same layers and the whole `AttentionNet` in PyTorch, 32 and 16 bits, time and peak of memory, on the same day | Whether the issue about speed (D4) is needed |
 | **S7** | Does ONNX Runtime accept the planned steps in opset 17? | Files written by hand: `Slice`, `ReduceL2` with attributes, `Softmax`, `Erf`, a `Reshape` with five axes, an unknown batch | §4.3 to §4.8 for ONNX |
+| **S8** | Do 5 blocks fit in 5.5 GB? | The sizes alone, for the network of rule 4, batch 4 and batch 2. No card, as soon as all operations describe themselves | Batch 4, or batch 2 twice (§4.10) |
 
 S1, S4 and S7 can run at once and come first. S2 and S3 go with their milestones, because their kernels are the spike. **S5 comes before the rest of
 #92 is built.**
 
-**When to stop and ask:** if S5 and S6 show that attention misses D4, or if `AttentionNet` in full size does not fit in 6 GB at batch 4
-in 16 bits.
+**When to stop and ask:** if one of the five rules of D4 cannot be met. Speed alone is no reason.
 
-*To do before S6:* the two Python installations that I tried have a PyTorch without CUDA, or none. M77 used one with CUDA (2.11), which still has to be
-found.
+*For S6:* PyTorch 2.11.0 with CUDA 12.8, the version of M77, is in uv's cache on the owner's computer, as is rotary_embedding_torch 0.9.2.
 
 ## 7. Tests
 
 - **The note network unchanged:** `graph-hash` on `master` and on the branch, on the CPU accelerator and on the card. The byte-for-byte ONNX
   test, the bits of `Conv2D` and the versions of the checkpoints stay as they are.
 - **The shared test of M77** (`OnDeviceAndInOnnx`: autograd, graph, memory reuse on and off, ONNX written, run and read back) also gets
-  finite differences, 16 bits, and a recording without numbers, which has to give **the same bits** as an ordinary one (without `BatchNorm2D`).
+  finite differences, 16 bits, and, from #86 on, a recording without numbers, which has to give **the same bits** as an ordinary one (without `BatchNorm2D`).
 - **Memory that was never written:** a test fills the memory of the graph with NaN before a step. Any gradient that is not
   cleared shows at once. This is for #88, but guards every operation.
-- **PyTorch fixtures** in a new file, `bands_golden.json`, by a new script, one seed for each case. Limits as in M77: 1e-5 or better on the
-  CPU, 1e-4 for gradients on the card, 3e-2 in 16 bits.
+- **PyTorch fixtures** in a new file, `bands_golden.json`, by a new script, one seed for each case. **The limits, set beforehand**, as the
+  relative distance to PyTorch in 32 bits:
+
+| | Output | Gradients |
+|---|---|---|
+| CPU | 1e-5 | 1e-5 |
+| Card, 32 bits, our kernels or the libraries in full precision | 1e-5 | 1e-4 |
+| Card, libraries with TF32 | 1e-3 | 1e-2 |
+| 16 bits, every path | 1e-2 | 3e-2 |
+
+  These are the limits of M77, where those paths existed; 1e-3 for the output with TF32 is new.
 
 | | Also |
 |---|---|
@@ -321,8 +415,10 @@ found.
 | #87 | There and back gives the same bits; a `Reshape` with two readers, before an activation, of a result that is also read itself, and as the output; an operation that divides its input differently, through ONNX |
 | #88 | Both halves joined again; one half unused; two slices that overlap |
 | #89 | One block against `WidthLinear`, bitwise on the CPU; sizes from 1 to 516; more than 6 and more than 36 blocks, for the joining |
-| #90 | Only zeros, in 32 and 16 bits; numbers of which the sum of squares does not fit in 16 bits |
-| #92 | Against `scaled_dot_product_attention`, with and without positions; one head, one place, one row; **pieces of different sizes give the same**; scores that would overflow in 16 bits |
+| #90 | Only zeros, in 32 and 16 bits; numbers of which the sum of squares does not fit in 16 bits; `BandRmsNorm` with one band against `RmsNorm` after a `Permute`, and with bands from 1 to 516 |
+| #92 | Against `scaled_dot_product_attention`, without positions and with those of rotary_embedding_torch; `Conv1x1` without bias, also after a training step; one head, one place, one row; pieces of every size give the same, also with a smaller last one, for which the size can be set from the tests only; **extreme scores** in 16 bits: above 65,504 before the softmax, all equal, one far above the rest, and very negative ones |
+| Memory | Keeping less against keeping everything: output and gradients **bit for bit the same**, in 32 and 16 bits; a network that is too large throws when the trainer is made, with the sizes; after making one, the first step takes no more memory |
+| `AttentionNet` | Output and all gradients as PyTorch's, for two different heads and unequal bands; the GLU per band against PyTorch's one layer and `glu` |
 | #93 | Every layer widened by 2 and by 1.5; depthwise; `BatchNorm2D` while training and while used; skip connections of two widths; deeper with factor 0; no noise: the same output within 1e-5; the same seed: the same weights; after growing with noise, the loss does not jump and goes on falling |
 
 - **By hand on the card:** all of it with `MINTPLAYER_TEST_GPU=1`, and with the libraries.
@@ -336,27 +432,28 @@ All land in the one pull request. An operation goes through all places of §4.1 
 | | Content | Issue | Spikes |
 |---|---|---|---|
 | **M78.0** | Guards: the hashes of `master`; the wider shared test; the NaN test on today's operations; the first three spikes | | S1, S4, S7 |
-| **M78.1** | The graph lets go; `GradMode.ShapesOnly()`; memory before and after | #86 | |
-| **M78.2** | `Reshape`, `Permute`, and the sizes in ONNX | #87 | S3 |
-| **M78.3** | `SliceChannels` | #88 | |
-| **M78.4** | `BandLinear` and its layer | #89 | S2 |
-| **M78.5** | `MixerNet` as a whole: fixture, graph, 16 bits, ONNX. **Everything for the `mixer` design is ready** | #87–#89 | |
+| **M78.1** | `Reshape`, `Permute`, and the sizes in ONNX | #87 | S3 |
+| **M78.2** | `SliceChannels` | #88 | |
+| **M78.3** | `BandLinear` and its layer | #89 | S2 |
+| **M78.4** | `MixerNet` as a whole: fixture, graph, 16 bits, ONNX. **Everything for the `mixer` design is ready** | #87–#89 | |
+| **M78.5** | The graph lets go; `GradMode.ShapesOnly()`, for the three new operations too; memory before and after | #86 | |
 | **M78.6** | `ChannelMap`, wider and deeper; the small U-Net; the temporary copy of Mintbeats' training | #93 | |
-| **M78.7** | `RmsNorm` | #90 | |
+| **M78.7** | `RmsNorm`, `BandRmsNorm`, and growing for `RmsNorm` | #90, D6 | |
 | **M78.8** | `Gelu` | #91 | |
-| **M78.9** | `Attention`: CPU and fixture, then the card, positions, the libraries, 16 bits, ONNX | #92 | S5 |
-| **M78.10** | `AttentionNet` as a whole; `graph-bench` for both networks; memory and time beside PyTorch | #90–#92 | S6 |
+| **M78.9** | `Conv1x1` without bias; `GateHeads`; keeping less; taking the memory at the start; the sizes of 5 blocks; `Attention`: CPU and fixture, then the card, positions, the libraries, 16 bits, ONNX | #92, D4, D6, D8 | S5, S8 |
+| **M78.10** | `AttentionNet` as a whole, with two kinds of heads; `graph-bench` for both networks; memory and time beside PyTorch | #90–#92 | S6 |
 | **M78.11** | The hashes again, all tests on the card, the full suite once; docs: `ARCHITECTURE.md` §9 and its table of changes, `PYTORCH_COMPARISON.md`, `PLAN.md`, the results in §10 | all | |
 
-M78.1 comes before all others. M78.2 to M78.4 and M78.6 to M78.8 do not depend on each other, except that `Widen` for `RmsNorm` and `BandLinear`
-needs those layers. M78.9 needs only M78.1 for itself; `AttentionNet` needs them all.
+The order of M78.1 to M78.3 is the owner's. Operations after M78.5 are written for recording without numbers at once.
 
 ## 9. Scope
 
 **Out:**
 
 - The new splitter itself: the choice of the design, its training and its scores. That is Mintbeats' work.
-- Changes in MintPlayer.Spark (D5), and a norm for each band (D6).
+- Changes in MintPlayer.Spark (D5); converting the file of a published network, and training one at full size (D6).
+- Layers without a bias other than `Conv1x1`.
+- Recomputing whole blocks ([#94](https://github.com/MintPlayer/MintPlayer.AI/issues/94)).
 - Masks, dropout, and queries and keys of different lengths in attention; a cache for generating text.
 - Growing the moments of AdamW; growth on a schedule for convolution networks (`GrowthPlateau` can already say when).
 - A network's file split for the browser, or in 8 or 4 bits. Mintbeats does that in Python.
