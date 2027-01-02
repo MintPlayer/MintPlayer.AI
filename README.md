@@ -244,8 +244,8 @@ Telemetry is read-only — a watched run trains bitwise-identically to an unwatc
 ## Run the tests
 
 ```
-dotnet test
+dotnet test -c Release --filter "Category!=Slow&Category!=Determinism"
 ```
 
-Statistical solve-threshold tests carry `[Trait("Category", "Slow")]`; filter with
-`dotnet test --filter "Category!=Slow"` for the fast loop.
+This is what CI runs, in two to three minutes. A bare `dotnet test` also runs the tests with
+`[Trait("Category", "Slow")]`, which train whole agents, and can take more than 20 minutes.

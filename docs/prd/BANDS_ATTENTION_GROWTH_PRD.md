@@ -423,7 +423,12 @@ S1, S4 and S7 can run at once and come first. S2 and S3 go with their milestones
 
 - **By hand on the card:** all of it with `MINTPLAYER_TEST_GPU=1`, and with the libraries.
 
-Type-check along the way; the full suite once, at the end.
+Type-check along the way; the full suite once, at the end, **with the filter of CI**: `dotnet test -c Release --filter "Category!=Slow&Category!=Determinism"`.
+
+**Observation (2027-01-02):** the suite was first started without that filter, beside a training on the same computer, and stopped after 24 minutes. Its log had
+been silent since the fourth minute, while the tests kept about two processors busy. The likely reason is the tests marked `Slow`, which train
+whole agents; that no test hung was not shown, because the run was stopped. The test step of CI on `master` takes 2.5 minutes. The classes that
+this work touches, 127 tests, took 48 seconds in two parts side by side.
 
 ## 8. Milestones
 
