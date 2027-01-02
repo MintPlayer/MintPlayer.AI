@@ -101,9 +101,9 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             foreach (var input in inputs.Where(input => order.Any(n => n.Op is not LossOp && n.Parents.Contains(input))))
             {
                 // A copy for the layers, which is given out again like any other result.
-                var (from, copy) = (_uploaded[input], _values[input] = Allocate(input));
+                _values[input] = Allocate(input);
                 _readers[input] -= int.MaxValue / 2;
-                _steps.Add(() => _backend.Convert(Plain(View(from)), Of(copy)));
+                Narrow(_uploaded[input], _values[input]);
             }
         foreach (var node in order) Forward(node);
         if (backward)
@@ -111,11 +111,32 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         else if (!_half) Output = _values[root];
         else
         {
-            var (result, output) = (_values[root], Output = Allocate(_values[root].Length));
-            _steps.Add(() => _backend.Convert(Of(result), Plain(View(output))));
+            Output = Allocate(_values[root].Length);
+            Widen(_values[root], Output);
         }
         PeakBytes = _peak * sizeof(float);
+        Forget();
     }
+
+    // These are methods, and not written where they are used, because a lambda keeps every variable that any lambda of its method uses.
+    private void Narrow(Slot from, Slot to) => _steps.Add(() => _backend.Convert(Plain(View(from)), Of(to)));
+    private void Widen(Slot from, Slot to) => _steps.Add(() => _backend.Convert(Of(from), Plain(View(to))));
+
+    /// <summary>
+    /// Lets go of the recording. The steps know places in memory and settings, and nothing else may keep a recorded result alive: with
+    /// its numbers and its closures that was 11 GB for a U-Net (#86).
+    /// </summary>
+    private void Forget()
+    {
+        foreach (var places in new[] { _values, _grads, _normalized, _uploaded }) places.Clear();
+        _stored.Clear();
+        _statistics.Clear();
+        _readers.Clear();
+        _trained.Clear();
+        _losses.Clear();
+    }
+
+    private int IndexOf(Tensor loss) => _losses.FindIndex(l => l.Loss == loss);
 
     public IReadOnlyList<Slot> Inputs { get; }
     public Slot? Output { get; }
@@ -354,7 +375,7 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
         {
             Slot each = Allocate(from.Length), gradient = Numbers(from.Length), rows = Allocate((from.Length + 1023) / 1024), blocks = Allocate((rows.Length + 63) / 64);
             Losses ??= Allocate(_losses.Count);
-            int index = _losses.FindIndex(l => l.Loss == node);
+            int index = IndexOf(node);
             float factor = _losses[index].Factor;
             var (y, w, loss) = (_uploaded[node.Parents[1]], _uploaded[node.Parents[2]], new Slot(Losses.Offset + index, 1));
             _steps.Add(() =>

@@ -17,6 +17,7 @@ public sealed partial class Tensor
             throw new ArgumentException($"Permute: ({string.Join(", ", order)}) does not name each of the {shape.Length} axes once.");
 
         int n = Rows, size = Cols;
+        if (WithoutNumbers([n, size], [this], new PermuteOp([.. shape], [.. order])) is { } recorded) return recorded;
         int[] from = SourcesOf(shape, order);
         var data = new float[Length];
         Parallel.For(0, n, i =>
@@ -45,6 +46,7 @@ public sealed partial class Tensor
         if (from < 0 || count < 1 || from > channels - count) throw new ArgumentException($"SliceChannels: there are no {count} channels from {from} in {channels}.");
 
         int n = Rows, stride = Cols, size = count * height * width, at = from * height * width;
+        if (WithoutNumbers([n, size], [this], new SliceOp(from, count, channels, height, width)) is { } recorded) return recorded;
         var data = new float[n * size];
         for (int i = 0; i < n; i++) Data.AsSpan(i * stride + at, size).CopyTo(data.AsSpan(i * size));
 
@@ -71,6 +73,7 @@ public sealed partial class Tensor
         int weights = op.Bands().Sum(b => b.In * b.Out);
         if (weight.Length != weights || bias.Length != outWidth) throw new ArgumentException($"BandLinear needs {weights} weights and a bias of {outWidth}, got {weight.Length} and {bias.Length}.");
 
+        if (WithoutNumbers([Rows, channels * height * outWidth], [this, weight, bias], op) is { } recorded) return recorded;
         var data = new float[checked(rows * outWidth)];
         foreach (var b in op.Bands())
         {

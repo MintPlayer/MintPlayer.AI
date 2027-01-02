@@ -9,6 +9,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Core.Numerics;
 /// </summary>
 public sealed partial class Tensor
 {
+    private readonly float[]? _data;
     private Tensor[]? _parents;
     private Action? _backwardFn;
 
@@ -24,13 +25,17 @@ public sealed partial class Tensor
         foreach (int d in shape) expected *= d;
         if (data.Length != expected)
             throw new ArgumentException($"Data length {data.Length} does not match shape ({string.Join('x', shape)}).");
-        Data = data;
+        _data = data;
+        Length = data.Length;
         Shape = shape;
     }
 
-    public float[] Data { get; }
+    /// <summary>A result that was only recorded (see <see cref="GradMode.ShapesOnly"/>).</summary>
+    private Tensor(int[] shape) => (Shape, Length) = (shape, checked(shape.Aggregate(1, (a, b) => a * b)));
+
+    public float[] Data => _data ?? throw new InvalidOperationException($"This result of {string.Join('x', Shape)} has no numbers: it was recorded with GradMode.ShapesOnly(), to be compiled or written to a file. An operation that reads it here cannot be recorded in that way.");
     public int[] Shape { get; }
-    public int Length => Data.Length;
+    public int Length { get; }
     public int Rank => Shape.Length;
 
     /// <summary>Rows of a rank-2 tensor (batch dimension by convention).</summary>
@@ -97,6 +102,7 @@ public sealed partial class Tensor
     {
         if (Length != 1)
             throw new InvalidOperationException("Backward() must be called on a scalar (loss) tensor.");
+        _ = Data; // refuses a recording without numbers
 
         var order = new List<Tensor>();
         var visited = new HashSet<Tensor>();
@@ -139,6 +145,18 @@ public sealed partial class Tensor
         }
         return result;
     }
+
+    /// <summary>
+    /// With <see cref="GradMode.ShapesOnly"/>: the result of an operation as it is recorded, before anything is calculated. Otherwise
+    /// null, and the operation goes on.
+    /// </summary>
+    private static Tensor? WithoutNumbers(int[] shape, Tensor[] parents, TensorOp op)
+    {
+        if (!GradMode.OnlyShapes) return null;
+        var result = new Tensor(shape);
+        if (GradMode.Enabled && Array.Exists(parents, p => p.NeedsGrad)) (result._parents, result.Op) = (parents, op);
+        return result;
+    }
 }
 
 /// <summary>
@@ -149,15 +167,31 @@ public static class GradMode
 {
     [ThreadStatic] private static int _noGradDepth;
 
+    [ThreadStatic] private static int _shapesDepth;
+
     public static bool Enabled => _noGradDepth == 0;
+
+    internal static bool OnlyShapes => _shapesDepth > 0;
+
+    /// <summary>
+    /// Records without calculating: <c>using (GradMode.ShapesOnly()) { ... }</c>. The results have sizes and a description, but no
+    /// numbers, so recording a large network for the device or for a file takes next to no memory and time. Inputs, weights and
+    /// statistics keep their numbers. <see cref="Nn.BatchNorm2D"/> does not move its statistics, as it does when it calculates.
+    /// Only operations with a <see cref="TensorOp"/> can be recorded in this way.
+    /// </summary>
+    public static IDisposable ShapesOnly()
+    {
+        _shapesDepth++;
+        return new Scope(() => _shapesDepth--);
+    }
 
     public static IDisposable NoGrad()
     {
         _noGradDepth++;
-        return new Scope();
+        return new Scope(() => _noGradDepth--);
     }
 
-    private sealed class Scope : IDisposable
+    private sealed class Scope(Action end) : IDisposable
     {
         private bool _disposed;
 
@@ -166,7 +200,7 @@ public static class GradMode
             if (!_disposed)
             {
                 _disposed = true;
-                _noGradDepth--;
+                end();
             }
         }
     }

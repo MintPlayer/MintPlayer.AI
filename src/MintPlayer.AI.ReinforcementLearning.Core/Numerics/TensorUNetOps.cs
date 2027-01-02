@@ -15,6 +15,7 @@ public sealed partial class Tensor
         if (channelsA < 1 || channelsB < 1 || Cols != sizeA || other.Cols != sizeB || other.Rows != n)
             throw new ArgumentException($"ConcatChannels: [{Rows},{Cols}] and [{other.Rows},{other.Cols}] are not {channelsA} and {channelsB} channels of {height} x {width}.");
 
+        if (WithoutNumbers([n, sizeA + sizeB], [this, other], new ConcatOp(channelsA, channelsB, height, width)) is { } recorded) return recorded;
         var data = new float[checked(n * (sizeA + sizeB))];
         for (int i = 0; i < n; i++)
         {
@@ -52,6 +53,7 @@ public sealed partial class Tensor
         if (weight.Rows != taps || weight.Cols != inC) throw new ArgumentException($"ConvTranspose2D weight must be [{taps},{inC}], got [{weight.Rows},{weight.Cols}].");
         if (bias.Length != outC) throw new ArgumentException($"ConvTranspose2D bias length {bias.Length} != outC {outC}.");
 
+        if (WithoutNumbers([n, outC * outPixels], [this, weight, bias], new ConvTransposeOp(shape)) is { } recorded) return recorded;
         var pixels = new float[m * inC];
         GatherNCHWToMOutC(Data, pixels, n, inC, shape.InH, shape.InW);
         var spread = new float[checked(m * taps)];
@@ -94,6 +96,7 @@ public sealed partial class Tensor
         if (channels < 1 || height < 1 || Cols != channels * height * width) throw new ArgumentException($"WidthLinear: {Cols} columns are not {channels} x {height} rows of {width}.");
         if (bias.Length != outWidth) throw new ArgumentException($"WidthLinear bias length {bias.Length} != {outWidth}.");
 
+        if (WithoutNumbers([Rows, channels * height * outWidth], [this, weight, bias], new WidthLinearOp(channels, height, width, outWidth)) is { } recorded) return recorded;
         var data = new float[checked(rows * outWidth)];
         for (int r = 0; r < rows; r++) bias.Data.CopyTo(data, r * outWidth);
         Backend.Current.Gemm(Data, weight.Data, data, rows, width, outWidth);
@@ -133,6 +136,7 @@ public sealed partial class Tensor
         if (groups < 1 || channels % groups != 0) throw new ArgumentException($"GroupNorm: {channels} channels do not divide into {groups} groups.");
         if (beta.Length != channels || Cols % channels != 0) throw new ArgumentException($"GroupNorm: {Cols} columns, gamma {channels} and beta {beta.Length} do not belong together.");
         int n = Rows, pixels = Cols / channels, perGroup = channels / groups, size = perGroup * pixels;
+        if (WithoutNumbers(Shape, [this, gamma, beta], new GroupNormOp(groups, channels, pixels, eps)) is { } recorded) return recorded;
         var x = Data;
 
         var data = new float[Length];
@@ -198,6 +202,7 @@ public sealed partial class Tensor
         CheckSameShape(this, targets);
         CheckSameShape(this, weights);
         if (targets.NeedsGrad || weights.NeedsGrad) throw new ArgumentException("A loss gives no gradient to its targets and weights.");
+        if (WithoutNumbers([1], [this, targets, weights], op) is { } recorded) return recorded;
         float[] x = Data, y = targets.Data, w = weights.Data;
         double sum = 0;
         for (int i = 0; i < x.Length; i++) sum += w[i] * loss((double)x[i] - y[i]);
@@ -214,6 +219,7 @@ public sealed partial class Tensor
     public static Tensor SumLosses(params (Tensor Loss, float Factor)[] losses)
     {
         if (losses.Length == 0 || losses.Any(l => l.Loss.Length != 1)) throw new ArgumentException("SumLosses takes one or more losses, each a single number.");
+        if (WithoutNumbers([1], [.. losses.Select(l => l.Loss)], new LossSumOp([.. losses.Select(l => l.Factor)])) is { } recorded) return recorded;
         float total = 0;
         foreach (var (loss, factor) in losses) total += factor * loss.Data[0];
         return MakeResult([total], [1], [.. losses.Select(l => l.Loss)], result => () =>

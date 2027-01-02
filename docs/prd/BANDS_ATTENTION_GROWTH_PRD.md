@@ -464,4 +464,9 @@ their heads, in positions, or in the order of their axes look the same.
 
 ## 10. Results of the spikes
 
-*None yet.*
+| | Result | So |
+|---|---|---|
+| **S1** (2027-01-02, after M78.5 instead of before it) | Weak references to every recorded result of the note network, the U-Net and `MixerNet`, with a training graph and a graph for use, in 32 and in 16 bits: after compiling and a garbage collection **none is alive**. It took both: the dictionaries emptied, and no lambda that uses a tensor | §4.2 (1) is complete. The test stays (`RecordingTests`) |
+
+**The guard of M78.0**, made with the code of `master`, twice the same, on the CPU accelerator:
+`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`, as in M77. The one on the card waits until the card is free.
