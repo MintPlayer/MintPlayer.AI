@@ -72,6 +72,29 @@ public class AttentionTests
         }, [2, H, W], Named(a, b));
     }
 
+    [Fact]
+    public void One_place_takes_from_itself_only()
+    {
+        // Rows of one place: what comes out is the value, and no score has a gradient.
+        Conv1x1Layer q = new(C, 4, H * W, 1, Rng(1)), v = new(C, 4, H * W, 1, Rng(3));
+        var x = new Tensor([.. Enumerable.Range(0, C * H * W).Select(i => MathF.Sin(i))], 1, C * H * W);
+        ConvGoldenTests.Close(v.Forward(x).Data, q.Forward(x).Attention(q.Forward(x), v.Forward(x), 2, 4, H * W, 1, 10_000f).Data, 1e-6, "values");
+        OnDeviceAndInOnnx(x =>
+        {
+            var y = v.Forward(x);
+            return y.Attention(y, y, 2, 4, H * W, 1, 10_000f);
+        }, [4, H, W], Named(v));
+    }
+
+    [Fact]
+    public void Equal_scores_give_the_mean()
+    {
+        var x = new Tensor([.. Enumerable.Range(0, 4 * W).Select(i => MathF.Sin(i))], 1, 4 * W);
+        var y = Tensor.Zeros(1, 4 * W).Attention(x, x, 1, 4, 1, W);
+        for (int c = 0; c < 4; c++)
+            for (int p = 0; p < W; p++) Assert.Equal(x.Data.Skip(c * W).Take(W).Average(), y.Data[c * W + p], 5);
+    }
+
     /// <summary>Scores of about 10^10, far above what 16 bits can hold and what an exponent can take.</summary>
     [Theory]
     [InlineData(false)]

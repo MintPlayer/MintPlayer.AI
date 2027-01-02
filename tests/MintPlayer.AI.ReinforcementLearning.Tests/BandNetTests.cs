@@ -9,7 +9,7 @@ namespace MintPlayer.AI.ReinforcementLearning.Tests;
 /// <summary>Whole networks with bands (M78): against PyTorch, on the device in 32 and 16 bits, and as ONNX. Two of them have attention, with heads of different sizes.</summary>
 public class BandNetTests
 {
-    private static readonly JsonElement Golden = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "bands_golden.json"))).RootElement;
+    internal static readonly JsonElement Golden = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Fixtures", "bands_golden.json"))).RootElement;
 
     private static IlgpuBackend Backend() => new(preferCpu: Environment.GetEnvironmentVariable("MINTPLAYER_TEST_GPU") != "1");
 
@@ -20,7 +20,7 @@ public class BandNetTests
         _ => new AttentionNet(AttentionNetShape.Small(heads: 3, headSize: 6), new Xoshiro256StarStar(seed)),
     };
 
-    private static (BandNet Net, JsonElement Golden, float[][] Batch, int N) FromPyTorch(string name)
+    internal static (BandNet Net, JsonElement Golden, float[][] Batch, int N) FromPyTorch(string name)
     {
         var net = Make(name, 1);
         var g = Golden.GetProperty(name);
@@ -33,7 +33,7 @@ public class BandNetTests
         return (net, g, [.. g.GetProperty("inputs").EnumerateArray().Select(i => i.EnumerateArray().Select(v => v.GetSingle()).ToArray())], g.GetProperty("n").GetInt32());
     }
 
-    private static void GradientsMatch(BandNet net, JsonElement g, float[][] gradients, double tolerance)
+    internal static void GradientsMatch(BandNet net, JsonElement g, float[][] gradients, double tolerance)
     {
         foreach (var ((name, _), gradient) in net.NamedParameters().Zip(gradients)) ConvGoldenTests.Close(ConvGoldenTests.Floats(g.GetProperty("gradients"), name), gradient, tolerance, name);
     }

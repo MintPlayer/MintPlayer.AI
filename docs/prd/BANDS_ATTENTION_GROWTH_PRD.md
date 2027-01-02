@@ -5,7 +5,7 @@
 branch `m78-bands-attention-growth` · investigated by a three-agent sweep · builds on
 [`UNET_GRAPH_PRD.md`](UNET_GRAPH_PRD.md) (M77)*
 
-**Status: the plan is agreed with the owner (2027-01-02); building has begun.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
+**Status: built, and checked on the processor (2027-01-02). What needs the card is still to do: S2, S3, S5, S6, the memory of rule 4 and all tests there.** Numbers marked *(est.)* are calculated; the spikes in §6 replace them. Findings come from
 reading the code, and nothing was run. What was not checked says so.
 
 ## 1. Summary
@@ -467,6 +467,21 @@ their heads, in positions, or in the order of their axes look the same.
 | | Result | So |
 |---|---|---|
 | **S1** (2027-01-02, after M78.5 instead of before it) | Weak references to every recorded result of the note network, the U-Net and `MixerNet`, with a training graph and a graph for use, in 32 and in 16 bits: after compiling and a garbage collection **none is alive**. It took both: the dictionaries emptied, and no lambda that uses a tensor | §4.2 (1) is complete. The test stays (`RecordingTests`) |
+| **S4** (2027-01-02) | `Gelu` with formula 7.1.26 in double: at most 2.1e-7 off between −10 and 10, its gradient 7.0e-8. In 32 bits within the 1e-5 of the output | The formula stays, one for the processor and the card |
+| **S7** (2027-01-02, with the real writer instead of files by hand) | ONNX Runtime takes all planned steps in opset 17, for any batch, and gives the same within 1e-5; attention also with its rows in groups, down to one | §4.3 to §4.8 as planned |
+| **S8** (2027-01-02, without a card) | The network of rule 4 with 10.8 million weights and 62 bands of 8 to 516 numbers, 16 bits. **Batch 4: 4.02 GB for everything**, of which 3.77 for results and tables (0.12 for the tables). Batch 2: 2.13 GB. With everything kept: 6.17 and 3.20 GB | **Batch 4 stays**; the limit is 5.5 GB. The card has to confirm it |
+
+**More is made again than §4.10 planned.** The results of `RmsNorm`, `BandRmsNorm` and `GateHeads` also follow in one step from what their own way back
+keeps anyway, so they are not kept either. That is why batch 4 needs less than the 3.6 to 4.3 GB for the blocks that were calculated.
+
+**A piece of attention is lifted out of the 16-bit images into 32 bits**, in all paths. So the question in S5 whether cuBLAS accepts 16 bits with a 32-bit
+outcome no longer matters, and no score can become too large. With `HalfPrecision`, `NvidiaLibraries.FullPrecision` therefore counts for attention.
+
+**`SplitGrowth.Grow` can be replaced, bit for bit** (D5), shown on a temporary copy of Mintbeats' network: 16 cases (wider by 1.5 and by 2, deeper, both at once;
+with and without noise; with and without `Apart`), 144 to 340 weights each, **none different**. What is left there is about 30 lines that say which layer has which map.
+
+**The test network `mixer` was changed once.** One of its targets lay 1.9e-4 from the answer, where 16-bit numbers are 4.9e-4 apart, and the gradient of
+an L1 loss is a sign. The targets now keep a distance of 0.01; the limits of §7 were not touched.
 
 **The guard of M78.0**, made with the code of `master`, twice the same, on the CPU accelerator:
-`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`, as in M77. The one on the card waits until the card is free.
+`7B36478E5A0C7BC37C758EDBE5B80BE3803F234364306CC6033B2C1385DB17C8`, as in M77. The finished branch gives the same on the CPU accelerator. The one on the card waits until the card is free.
