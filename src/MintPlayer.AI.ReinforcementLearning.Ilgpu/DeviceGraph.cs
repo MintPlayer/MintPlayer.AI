@@ -290,6 +290,14 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Data(parents[0]);
                 if (_backward) Reads(node);
                 break;
+            case GeluOp:
+                Data(parents[0]);
+                if (_backward) Reads(parents[0]);
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                Data(parents[0]);
+                Trained(parents[1]);
+                break;
             case ConvTransposeOp:
                 Data(parents[0]);
                 Trained(parents[1]);
@@ -439,6 +447,12 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 break;
             case TanhOp:
                 _steps.Add(() => _backend.TanhTo(Of(from), Of(to)));
+                break;
+            case GeluOp:
+                _steps.Add(() => _backend.GeluTo(Of(from), Of(to)));
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                RmsForward(node, from, to);
                 break;
             case ConvTransposeOp up:
             {
@@ -672,6 +686,15 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
                 Done(node);
                 Give(x, d);
                 break;
+            case GeluOp:
+                var input = _values[x];
+                _steps.Add(() => _backend.GeluBackward(Of(d), Of(input)));
+                Done(x);
+                Give(x, d);
+                break;
+            case RmsNormOp or BandRmsNormOp:
+                RmsBackward(node, d);
+                break;
             case ConvTransposeOp up:
                 TransposedBackward(node, up, d);
                 break;
@@ -815,6 +838,87 @@ internal sealed class DeviceGraph<T> : IDeviceGraph where T : unmanaged, INumber
             Give(x, to);
         }
         Release(d);
+    }
+
+    /// <summary>What a normalization by size takes together, how many neighbours have the same gamma, and below what size there is nothing.</summary>
+    private static (Lines[] Bands, int Inner, float Epsilon) LinesOf(TensorOp? op)
+    {
+        if (op is RmsNormOp norm) return ([new Lines(norm.Channels, norm.Pixels, norm.Pixels, norm.Channels * norm.Pixels, 0)], norm.Pixels, norm.Epsilon);
+        var bands = (BandRmsNormOp)op!;
+        int at = 0;
+        return ([.. bands.Sizes.Select(size => new Lines(size, 1, 1, bands.Width, (at += size) - size))], 1, bands.Epsilon);
+    }
+
+    private void RmsForward(Tensor node, Slot from, Slot to)
+    {
+        var (bands, inner, epsilon) = LinesOf(node.Op);
+        var gamma = Weight(node.Parents[1]);
+        int count = bands[0].Count(from.Length);
+        Slot normalized = Allocate(node), squares = Allocate((long)count * bands.Length);
+        _steps.Add(() =>
+        {
+            for (int b = 0; b < bands.Length; b++)
+            {
+                var some = View(squares).SubView(b * count, count);
+                _backend.SumLines(Of(from), Of(from), some, bands[b]);
+                _backend.NormalizeLines(Of(from), some, Of(normalized), bands[b], epsilon);
+            }
+            _backend.ScaleTo(Of(normalized), gamma(), Of(to), inner);
+        });
+        if (_backward) (_normalized[node], _statistics[node]) = (normalized, (squares, squares));
+        else
+        {
+            Release(normalized);
+            Release(squares);
+        }
+    }
+
+    private void RmsBackward(Tensor node, Slot d)
+    {
+        var x = node.Parents[0];
+        var (bands, inner, epsilon) = LinesOf(node.Op);
+        var (normalized, squares) = (_normalized[node], _statistics[node].Mean);
+        var (gamma, dGamma) = (Weight(node.Parents[1]), Gradient(node.Parents[1]));
+        int count = bands[0].Count(d.Length);
+        if (node.Op is RmsNormOp norm)
+        {
+            var (width, height) = RowsOf(norm.Pixels);
+            var rows = Allocate((long)_batch * norm.Channels * height);
+            _steps.Add(() =>
+            {
+                _backend.SumRows(Of(d), Of(normalized), View(rows), View(rows), width, height, RowSum.Products);
+                _backend.SumChannels(View(rows), dGamma, height, 1f);
+            });
+            Release(rows);
+        }
+        else
+        {
+            int columns = (int)dGamma.Length, all = d.Length / columns, perPart = (int)Math.Ceiling(Math.Sqrt(all));
+            var sums = Allocate((long)(all + perPart - 1) / perPart * columns);
+            _steps.Add(() =>
+            {
+                _backend.SumColumnProducts(Of(d), Of(normalized), View(sums), columns, perPart);
+                _backend.SumParts(Plain(View(sums)), dGamma);
+            });
+            Release(sums);
+        }
+        if (NeedsGradient(x))
+        {
+            var along = Allocate(count);
+            _steps.Add(() =>
+            {
+                _backend.ScaleChannels(Of(d), gamma(), inner);
+                for (int b = 0; b < bands.Length; b++)
+                {
+                    _backend.SumLines(Of(d), Of(normalized), View(along), bands[b]);
+                    _backend.LinesBackward(Of(d), Of(normalized), View(squares).SubView(b * count, count), View(along), bands[b], epsilon);
+                }
+            });
+            Release(along);
+        }
+        Release(normalized);
+        Release(squares);
+        Give(x, d);
     }
 
     /// <summary>The sum of a gradient per column.</summary>

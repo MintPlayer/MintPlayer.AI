@@ -39,6 +39,108 @@ public class BandOpsTests
         foreach (var (name, weight) in names.Zip(weights)) ConvGoldenTests.Close(ConvGoldenTests.Floats(g, "d" + name), weight.Grad!, 1e-5, name + " gradient");
     }
 
+    // ── RmsNorm and BandRmsNorm (#90) ──
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void RmsNorm_matches_PyTorch(int index)
+        => MatchesPyTorch(Golden.GetProperty("rms")[index], (x, s, w) => x.RmsNorm(w[0], s[0], s[1], s[2]), "gamma");
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void BandRmsNorm_matches_PyTorch(int index)
+    {
+        var g = Golden.GetProperty("band_rms")[index];
+        MatchesPyTorch(g, (x, s, w) => x.BandRmsNorm(w[0], Integers(g, "bands"), s[0], s[1]), "gamma");
+    }
+
+    private static T With<T>(T module, ulong seed) where T : IModule
+    {
+        var rng = Rng(seed);
+        foreach (var p in module.Parameters())
+            for (int i = 0; i < p.Length; i++) p.Data[i] = (float)(0.5 + rng.NextDouble());
+        return module;
+    }
+
+    [Fact]
+    public void RmsNorm()
+    {
+        var (a, norm, b) = (new Conv1x1Layer(C, 5, H, W, Rng()), With(new RmsNorm(5, H, W), 3), new Conv1x1Layer(5, 2, H, W, Rng(8)));
+        OnDeviceAndInOnnx(x => b.Forward(norm.Forward(a.Forward(x)).Tanh()), [2, H, W], Named(a, norm, b));
+    }
+
+    [Theory]
+    [InlineData(new[] { 1, 5, 2 })]
+    [InlineData(new[] { 1, 1, 1, 1, 1, 1, 1, 1 })]
+    [InlineData(new[] { 516, 1, 3 })]
+    public void BandRmsNorm(int[] sizes)
+    {
+        var (a, norm) = (new WidthLinearLayer(C, H, W, sizes.Sum(), Rng()), With(new BandRmsNorm(C, H, sizes), 3));
+        OnDeviceAndInOnnx(x => norm.Forward(a.Forward(x)).Tanh(), [C, H, sizes.Sum()], Named(a, norm));
+    }
+
+    [Fact]
+    public void One_band_is_an_RmsNorm_along_the_other_axis()
+    {
+        var x = new Tensor([.. Enumerable.Range(0, 2 * C * W).Select(i => MathF.Sin(i))], 2, C * W);
+        var gamma = new Tensor([.. Enumerable.Range(1, W).Select(i => i * 0.3f)], W);
+        Assert.Equal(x.BandRmsNorm(gamma, [W], C, 1).Data, x.Permute([C, W], [1, 0]).RmsNorm(gamma, W, 1, C).Permute([W, C], [1, 0]).Data);
+    }
+
+    /// <summary>A place with only zeros gives zeros and no gradient, and numbers whose squares do not fit in 16 bits are no problem there.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Silent_and_loud_places_are_safe(bool half)
+    {
+        const int places = 4, channels = 3;
+        float[] sound = [0, 300, 1, 0, 0, 400, 2, 0, 0, 1200, 2, 0]; // places 0 and 3 are silent; the squares of place 1 are 1,690,000
+        var scale = new Conv1x1Layer(channels, channels, 1, places, Rng());
+        Array.Clear(scale.Bias.Data);
+        for (int i = 0; i < 9; i++) scale.Weight.Data[i] = i % 4 == 0 ? 1f : 0f; // gives what it gets
+        var norm = new RmsNorm(channels, 1, places);
+        Tensor[] inputs = [Tensor.Zeros(1, 12), Tensor.Zeros(1, 12), Tensor.Zeros(1, 12)];
+        var output = norm.Forward(scale.Forward(inputs[0]));
+        using var backend = new IlgpuBackend(preferCpu: Environment.GetEnvironmentVariable("MINTPLAYER_TEST_GPU") != "1");
+        using var trainer = new DeviceGraphTrainer(backend, output.L1Loss(inputs[1], inputs[2]), inputs, [.. scale.Parameters(), .. norm.Parameters()], [], 1, new(HalfPrecision: half));
+        var (loss, gradients) = trainer.DebugGradients([sound, [.. Enumerable.Repeat(-1f, 12)], [.. Enumerable.Repeat(1f, 12)]]);
+        Assert.True(float.IsFinite(loss));
+        Assert.All(gradients.SelectMany(g => g), v => Assert.True(float.IsFinite(v) && Math.Abs(v) < 100, $"{v}"));
+        using var forward = trainer.CreateForward(output, inputs[0], 1, average: false);
+        var y = forward.Run(sound);
+        float root = MathF.Sqrt(3);
+        float[] expected = [0, 300f / 1300 * root, root / 3, 0, 0, 400f / 1300 * root, 2 * root / 3, 0, 0, 1200f / 1300 * root, 2 * root / 3, 0];
+        ConvGoldenTests.Close(expected, y, half ? 1e-3 : 1e-6, "output");
+
+        var x = new Tensor(sound, 1, 12) { RequiresGrad = true };
+        x.RmsNorm(norm.Gamma, channels, 1, places).Sum().Backward();
+        foreach (int silent in new[] { 0, 3, 4, 7, 8, 11 }) Assert.Equal(0f, x.Grad![silent]);
+    }
+
+    // ── Gelu (#91) ──
+
+    [Fact]
+    public void Gelu_matches_PyTorch()
+    {
+        var three = Tensor.Full(3f, 2, 60);
+        MatchesPyTorch(Golden.GetProperty("gelu"), (x, _) => x.Mul(three).Gelu());
+    }
+
+    [Fact]
+    public void Gelu()
+    {
+        var (a, b) = (new Conv1x1Layer(C, 4, H, W, Rng()), new Conv1x1Layer(4, 2, H, W, Rng(8)));
+        OnDeviceAndInOnnx(x => b.Forward(a.Forward(x).Gelu()), [2, H, W], Named(a, b));
+        OnDeviceAndInOnnx(x =>
+        {
+            var y = a.Forward(x); // with another reader, which changes nothing in what Gelu reads on the way back
+            return y.Gelu().Add(y.Tanh());
+        }, [4, H, W], Named(a));
+    }
+
     // ── BandLinear (#89) ──
 
     [Theory]

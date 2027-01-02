@@ -112,6 +112,86 @@ public sealed partial class Tensor
         }
     }
 
+    /// <summary>
+    /// Root mean square normalization over the channels of each place: [N, C·H·W] → the same, <c>x / max(‖x‖, eps) · √C · gamma</c> with one
+    /// gamma for each channel. Nothing is taken off, and no place depends on another. Where there are only zeros (a size below
+    /// <paramref name="eps"/>) the gradient is zero: by the formula it would be of the order of 1 / eps, which ruins a step.
+    /// </summary>
+    public Tensor RmsNorm(Tensor gamma, int channels, int height, int width, float eps = 1e-12f)
+    {
+        CheckRank2(this);
+        if (channels < 1 || height < 1 || width < 1 || Cols != channels * height * width || gamma.Length != channels) throw new ArgumentException($"RmsNorm: {Cols} columns and a gamma of {gamma.Length} are not {channels} channels of {height} x {width}.");
+        int pixels = height * width;
+        return Rms(gamma, pixels, new RmsNormOp(channels, pixels, eps), eps, [(channels, pixels, pixels, channels * pixels, 0)]);
+    }
+
+    /// <summary>
+    /// The same along the width, for each band of columns apart: <c>x / max(‖x in the band‖, eps) · √size · gamma</c>, with the size of that
+    /// band and one gamma for each column. Every channel and row by itself. Published networks that divide a sound into bands begin with it.
+    /// </summary>
+    public Tensor BandRmsNorm(Tensor gamma, int[] sizes, int channels, int height, float eps = 1e-12f)
+    {
+        CheckRank2(this);
+        int width = sizes.Sum(), at = 0;
+        if (sizes.Length == 0 || sizes.Any(s => s < 1) || channels < 1 || height < 1 || Cols != channels * height * width || gamma.Length != width)
+            throw new ArgumentException($"BandRmsNorm: {Cols} columns and a gamma of {gamma.Length} are not {channels} x {height} rows of {width} in {sizes.Length} bands.");
+        return Rms(gamma, 1, new BandRmsNormOp([.. sizes], channels, height, eps), eps, [.. sizes.Select(size => (size, 1, 1, width, (at += size) - size))]);
+    }
+
+    /// <param name="inner">Neighbours that have the same gamma.</param>
+    /// <param name="bands">
+    /// Lines of <c>Size</c> numbers that lie <c>Step</c> apart. In every block of <c>Block</c> numbers <c>Lines</c> of them begin, next to each
+    /// other, <c>At</c> numbers from its start.
+    /// </param>
+    private Tensor Rms(Tensor gamma, int inner, TensorOp op, float eps, (int Size, int Step, int Lines, int Block, int At)[] bands)
+    {
+        if (WithoutNumbers(Shape, [this, gamma], op) is { } recorded) return recorded;
+        var normalized = new float[Length];
+        var factors = new double[bands.Length][]; // √size / ‖x‖ for each line, 0 where there are only zeros
+        for (int b = 0; b < bands.Length; b++)
+        {
+            var (size, step, lines, block, at) = bands[b];
+            var factor = factors[b] = new double[Length / block * lines];
+            Parallel.For(0, factor.Length, l =>
+            {
+                int from = l / lines * block + l % lines + at, to = from + size * step;
+                double squares = 0;
+                for (int i = from; i < to; i += step) squares += (double)Data[i] * Data[i];
+                double norm = Math.Sqrt(squares), root = Math.Sqrt(size);
+                for (int i = from; i < to; i += step) normalized[i] = (float)(Data[i] / Math.Max(norm, eps) * root);
+                factor[l] = norm < eps ? 0 : root / norm;
+            });
+        }
+        var data = new float[Length];
+        for (int i = 0; i < data.Length; i++) data[i] = normalized[i] * gamma.Data[i / inner % gamma.Length];
+
+        return MakeResult(data, Shape, [this, gamma], result => () =>
+        {
+            var d = result.Grad!;
+            if (gamma.NeedsGrad)
+            {
+                gamma.EnsureGrad();
+                var sums = new double[gamma.Length];
+                for (int i = 0; i < d.Length; i++) sums[i / inner % sums.Length] += (double)d[i] * normalized[i];
+                for (int c = 0; c < sums.Length; c++) gamma.Grad![c] += (float)sums[c];
+            }
+            if (!NeedsGrad) return;
+            EnsureGrad();
+            for (int b = 0; b < bands.Length; b++)
+            {
+                var (size, step, lines, block, at) = bands[b];
+                var factor = factors[b];
+                Parallel.For(0, factor.Length, l =>
+                {
+                    int from = l / lines * block + l % lines + at, to = from + size * step;
+                    double along = 0;
+                    for (int i = from; i < to; i += step) along += (double)d[i] * gamma.Data[i / inner % gamma.Length] * normalized[i];
+                    for (int i = from; i < to; i += step) Grad![i] += (float)(factor[l] * ((double)d[i] * gamma.Data[i / inner % gamma.Length] - normalized[i] * along / size));
+                });
+            }
+        }, op);
+    }
+
     /// <summary>For each place in an example of the result: the place that its number comes from.</summary>
     private static int[] SourcesOf(int[] shape, int[] order)
     {

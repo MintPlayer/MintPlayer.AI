@@ -181,6 +181,9 @@ public class ConvGrowthTests
         // A group with channels of two layers would become one of the first and one of the second.
         var across = ChannelMap.Concat(ChannelMap.Widen(2, 4), ChannelMap.Widen(2, 4));
         Assert.Throws<ArgumentException>(() => Net2Net.Widen(new GroupNorm(1, 4), new GroupNorm(2, 8), across));
+        // The size of a place is taken over all channels, and these do not all count twice.
+        Net2Net.Widen(new RmsNorm(4, H, W), new RmsNorm(8, H, W), ChannelMap.Widen(4, 8));
+        Assert.Throws<ArgumentException>(() => Net2Net.Widen(new RmsNorm(4, H, W), new RmsNorm(6, H, W), ChannelMap.Widen(4, 6)));
         // As many groups as before, but twice as large.
         Assert.Throws<ArgumentException>(() => Net2Net.Widen(new GroupNorm(2, 4), new GroupNorm(2, 8), ChannelMap.Widen(4, 8)));
         var depth = new DepthwiseConv2DLayer(new(2, H, W, 2, 3, 3), Rng());

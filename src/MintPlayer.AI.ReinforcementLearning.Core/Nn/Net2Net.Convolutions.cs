@@ -64,6 +64,17 @@ public static partial class Net2Net
         foreach (var (from, to) in old.Parameters().Concat(old.Buffers()).Zip(larger.Parameters().Concat(larger.Buffers()))) Copy(from, to, map);
     }
 
+    /// <summary>
+    /// The size of a place is taken over all channels, so this stays the same only when every channel is there equally often: twice as
+    /// wide, and not one and a half times.
+    /// </summary>
+    public static void Widen(RmsNorm old, RmsNorm larger, ChannelMap map)
+    {
+        Check(map, old.Gamma.Length, larger.Gamma.Length);
+        if (!map.IsEven) throw new ArgumentException($"An RmsNorm of {map.From} channels does not stay the same with {map.To}: every channel has to be there equally often.");
+        Copy(old.Gamma, larger.Gamma, map);
+    }
+
     /// <summary>A layer of which nothing grows, such as one along the width, which has the same weights for every channel.</summary>
     public static void Copy(IModule old, IModule same)
     {

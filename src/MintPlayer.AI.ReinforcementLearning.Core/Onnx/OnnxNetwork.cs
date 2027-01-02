@@ -77,13 +77,16 @@ public sealed class OnnxNetwork
                     Keep(tensor.Parents[1], [wide.OutWidth, wide.Width], turned: true);
                     Keep(tensor.Parents[2], [wide.OutWidth]);
                     break;
+                case RmsNormOp or BandRmsNormOp:
+                    Keep(tensor.Parents[1], [tensor.Parents[1].Length]);
+                    break;
                 case BandLinearOp:
                     foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [t.Length]);
                     break;
                 case GroupNormOp norm:
                     foreach (var t in new[] { tensor.Parents[1], tensor.Parents[2] }) Keep(t, [norm.Channels]);
                     break;
-                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or ConcatOp or SliceOp or ReshapeOp or PermuteOp:
+                case AddOp or MulOp or ReluOp or SigmoidOp or TanhOp or GeluOp or ConcatOp or SliceOp or ReshapeOp or PermuteOp:
                     break;
                 default:
                     throw new NotSupportedException($"There is no ONNX for {tensor.Op?.ToString() ?? "an operation that does not describe itself"}.");
@@ -142,6 +145,15 @@ public sealed class OnnxNetwork
                 case SliceOp slice:
                     Cut(values[tensor], read[tensor.Parents[0]], slice.From, slice.Count, axis: 1);
                     break;
+                case GeluOp:
+                    Gelu(values[tensor], read[tensor.Parents[0]]);
+                    break;
+                case RmsNormOp norm:
+                    Channels(tensor, norm, read);
+                    break;
+                case BandRmsNormOp norm:
+                    BandNorm(tensor, norm, read);
+                    break;
                 case BandLinearOp bands:
                     Bands(tensor, bands, read);
                     break;
@@ -188,6 +200,56 @@ public sealed class OnnxNetwork
             constants.Add(Sizes($"{output}_to", from + count));
             constants.Add(Sizes($"{output}_axis", axis));
             Add("Slice", output, [input, $"{output}_from", $"{output}_to", $"{output}_axis"]);
+        }
+
+        string Number(string name, float value)
+        {
+            constants.Add(Initializer(name, [], [value]));
+            return name;
+        }
+
+        void Gelu(string y, string x)
+        {
+            Add("Mul", $"{y}_scaled", [x, Number($"{y}_root", 0.70710678f)]);
+            Add("Erf", $"{y}_erf", [$"{y}_scaled"]);
+            Add("Add", $"{y}_twice", [$"{y}_erf", Number($"{y}_one", 1f)]);
+            Add("Mul", $"{y}_open", [x, $"{y}_twice"]);
+            Add("Mul", y, [$"{y}_open", Number($"{y}_half", 0.5f)]);
+        }
+
+        // x / max(‖x‖, eps) · √size along an axis. In a file with 16 bits these steps have to stay in 32: the squares are too large for it, and eps too small.
+        void Sized(string y, string x, int axis, int size, float eps)
+        {
+            Add("ReduceL2", $"{y}_size", [x], new ProtoMessage().Text(1, "axes").Int(20, 7).Int(8, axis));
+            Add("Max", $"{y}_least", [$"{y}_size", Number($"{y}_eps", eps)]);
+            Add("Div", $"{y}_unit", [x, $"{y}_least"]);
+            Add("Mul", y, [$"{y}_unit", Number($"{y}_root", MathF.Sqrt(size))]);
+        }
+
+        void Channels(Tensor tensor, RmsNormOp norm, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            Sized($"{y}_normalized", values[tensor.Parents[0]], axis: 1, norm.Channels, norm.Epsilon);
+            constants.Add(Sizes($"{y}_axes", 1, 2));
+            Add("Unsqueeze", $"{y}_scale", [values[tensor.Parents[1]], $"{y}_axes"]);
+            Add("Mul", y, [$"{y}_normalized", $"{y}_scale"]);
+        }
+
+        void BandNorm(Tensor tensor, BandRmsNormOp norm, Dictionary<Tensor, string> values)
+        {
+            string y = values[tensor];
+            var parts = new List<string>();
+            int at = 0;
+            foreach (int size in norm.Sizes)
+            {
+                string part = $"{y}_band{parts.Count}";
+                Cut($"{part}_in", values[tensor.Parents[0]], at, size, axis: 3);
+                Sized(part, $"{part}_in", axis: 3, size, norm.Epsilon);
+                parts.Add(part);
+                at += size;
+            }
+            Joined($"{y}_normalized", parts, axis: 3);
+            Add("Mul", y, [$"{y}_normalized", values[tensor.Parents[1]]]);
         }
 
         void Bands(Tensor tensor, BandLinearOp op, Dictionary<Tensor, string> values)
@@ -258,6 +320,8 @@ public sealed class OnnxNetwork
             SliceOp slice => [slice.Channels, slice.Height, slice.Width],
             ChannelOffsetOp offset => [offset.Channels, offset.Height, offset.Width],
             BatchNormOp norm => Channels(norm.Channels),
+            RmsNormOp norm => Channels(norm.Channels),
+            BandRmsNormOp norm => [norm.Channels, norm.Height, norm.Width],
             GroupNormOp norm => Channels(norm.Channels),
             PermuteOp permute => [.. permute.Shape],
             _ => dims,

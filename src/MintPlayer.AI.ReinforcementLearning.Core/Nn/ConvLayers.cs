@@ -124,6 +124,24 @@ public sealed class GroupNorm(int groups, int channels, float eps = 1e-5f) : IMo
     public IEnumerable<Tensor> Parameters() => [Gamma, Beta];
 }
 
+/// <summary>Root mean square normalization over the channels of each place, with one gamma for each channel. See <see cref="Tensor.RmsNorm"/>.</summary>
+public sealed class RmsNorm(int channels, int height, int width, float eps = 1e-12f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, channels).Data, channels) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.RmsNorm(Gamma, channels, height, width, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma];
+}
+
+/// <summary>The same along the width, for each band of columns apart, with one gamma for each column. See <see cref="Tensor.BandRmsNorm"/>.</summary>
+public sealed class BandRmsNorm(int channels, int height, int[] sizes, float eps = 1e-12f) : IModule
+{
+    public Tensor Gamma { get; } = new(Tensor.Full(1f, sizes.Sum()).Data, sizes.Sum()) { RequiresGrad = true };
+
+    public Tensor Forward(Tensor input) => input.BandRmsNorm(Gamma, sizes, channels, height, eps);
+    public IEnumerable<Tensor> Parameters() => [Gamma];
+}
+
 /// <summary>
 /// Batch normalization per channel (PyTorch's <c>BatchNorm2d</c>, with its defaults). Set <see cref="Training"/> to
 /// false to use the network: then it normalizes with the statistics that it gathered, and an image is no longer

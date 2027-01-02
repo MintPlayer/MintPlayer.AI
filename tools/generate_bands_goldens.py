@@ -88,7 +88,24 @@ def mixer(seed, ins=[2, 5, 3], outs=[3, 6, 4], d=4, t=6, blocks=2):
     return network(seed, weights, (1, t, sum(ins)), (1, t, sum(outs)), forward)
 
 
+def rms(x, gamma, dim, size):
+    return F.normalize(x, dim=dim) * size ** 0.5 * gamma
+
+
+def rms_norm(seed, shape):
+    return with_weights(seed, shape, dict(gamma=(shape[0],)), lambda x, gamma: rms(x, gamma.reshape(-1, 1, 1), 1, shape[0]))
+
+
+def band_rms_norm(seed, channels, height, sizes):
+    def operation(x, gamma):
+        return torch.cat([rms(p, g, -1, s) for p, g, s in zip(x.split(sizes, -1), gamma.split(sizes), sizes)], -1)
+    return with_weights(seed, (channels, height, sum(sizes)), dict(gamma=(sum(sizes),)), operation, bands=sizes)
+
+
 golden = dict(
+    rms=[rms_norm(31, (4, 2, 3)), rms_norm(32, (1, 2, 5)), rms_norm(33, (7, 1, 4))],
+    band_rms=[band_rms_norm(41, 2, 3, [1, 4, 2, 7]), band_rms_norm(42, 1, 2, [6])],
+    gelu=one_input(51, (3, 4, 5), lambda x: F.gelu(3 * x)),
     mixer=mixer(101),
     bands=[bands(21, 2, 3, [1, 4, 2, 7], [3, 3, 3, 3]), bands(22, 1, 4, [3, 3], [1, 6]), bands(23, 2, 2, [5, 5, 5], [5, 5, 5])],
     permute=[permute(1, (3, 4), (1, 0)), permute(2, (3, 4, 5), (0, 2, 1)), permute(3, (3, 4, 5), (2, 0, 1)), permute(4, (2, 3, 4, 5), (3, 1, 0, 2))],

@@ -22,6 +22,9 @@ public sealed record SigmoidOp : TensorOp;
 /// <summary>Elementwise hyperbolic tangent. Parent: x.</summary>
 public sealed record TanhOp : TensorOp;
 
+/// <summary>Elementwise x · Φ(x), in the exact form with the error function. Parent: x.</summary>
+public sealed record GeluOp : TensorOp;
+
 /// <summary>The channels of b behind those of a. Parents: a, b.</summary>
 public sealed record ConcatOp(int ChannelsA, int ChannelsB, int Height, int Width) : TensorOp;
 
@@ -69,6 +72,15 @@ public sealed record BandLinearOp(IReadOnlyList<int> InSizes, IReadOnlyList<int>
 
 /// <summary>Normalization per example and group of channels. Parents: input, gamma, beta.</summary>
 public sealed record GroupNormOp(int Groups, int Channels, int Pixels, float Epsilon) : TensorOp;
+
+/// <summary>Every place of an image divided by the size of its channels together. Parents: input, gamma.</summary>
+public sealed record RmsNormOp(int Channels, int Pixels, float Epsilon) : TensorOp;
+
+/// <summary>Every row of an image divided by its size, for each band of columns apart. Parents: input, gamma.</summary>
+public sealed record BandRmsNormOp(IReadOnlyList<int> Sizes, int Channels, int Height, float Epsilon) : TensorOp
+{
+    public int Width { get; } = Sizes.Sum();
+}
 
 /// <summary>A loss: one number, the mean over all elements. Parents: prediction, targets, weights.</summary>
 public abstract record LossOp : TensorOp;

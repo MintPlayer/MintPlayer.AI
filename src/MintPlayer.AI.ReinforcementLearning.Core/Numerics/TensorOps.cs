@@ -10,6 +10,7 @@ public sealed partial class Tensor
     private static readonly MulOp MulDescription = new();
     private static readonly SigmoidOp SigmoidDescription = new();
     private static readonly TanhOp TanhDescription = new();
+    private static readonly GeluOp GeluDescription = new();
 
     /// <summary>[m,k] · [k,n] → [m,n]</summary>
     public Tensor MatMul(Tensor other)
@@ -134,6 +135,8 @@ public sealed partial class Tensor
     public Tensor Relu() => MapOp(UnaryOp.Relu);
     public Tensor Tanh() => MapOp(UnaryOp.Tanh);
     public Tensor Sigmoid() => MapOp(UnaryOp.Sigmoid);
+    /// <summary>x · Φ(x), the exact form (PyTorch's default), not the one with a tangent.</summary>
+    public Tensor Gelu() => MapOp(UnaryOp.Gelu);
     public Tensor Exp() => MapOp(UnaryOp.Exp);
     public Tensor Log() => MapOp(UnaryOp.Log);
 
@@ -144,6 +147,7 @@ public sealed partial class Tensor
             UnaryOp.Relu => ReluDescription,
             UnaryOp.Sigmoid => SigmoidDescription,
             UnaryOp.Tanh => TanhDescription,
+            UnaryOp.Gelu => GeluDescription,
             _ => null,
         };
         if (description is not null && WithoutNumbers(Shape, [this], description) is { } recorded) return recorded;
